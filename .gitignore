@@ -1,0 +1,10 @@
+# Secrets and tokens
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+.vscode/

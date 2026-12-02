@@ -1,0 +1,765 @@
+# ContextForge MCP Gateway — local stack (project-owned).
+# Derived from IBM/mcp-context-forge v1.1.1 docker-compose.yml + laptop sizing,
+# trimmed to the services we run. Secrets/sizing come from .env (same folder).
+#
+#   nginx :8080 -> gateway -> pgbouncer -> postgres      (+ redis cache)
+#   web_ui :3001 (+ web_ui_redis)                         new Web UI
+#   graylog_mcp, yfinance_mcp                             stdio -> HTTP MCP bridges
+#   mongodb_mcp, jenkins_test_mcp, jenkins_prod_mcp       native HTTP MCP servers
+#
+# Upgrade: bump GATEWAY_IMAGE in .env (and mcp-contextforge-gateway in bridges/graylog),
+# then compare with the upstream docker-compose.yml release notes.
+
+name: contextforge
+services:
+  nginx:
+    build:
+      context: ./nginx
+      dockerfile: Dockerfile
+    depends_on:
+      gateway:
+        condition: service_healthy
+        required: true
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 256M
+        reservations:
+          cpus: '0.1'
+          memory: 64M
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 10s
+      test:
+      - CMD
+      - curl
+      - -f
+      - http://localhost/health
+      timeout: 5s
+    image: contextforge/nginx-cache:local
+    networks:
+      mcpnet: null
+    ports:
+    - ${NGINX_PORT:-8080}:80
+    restart: unless-stopped
+    sysctls:
+    - net.ipv4.tcp_fin_timeout=15
+    - net.ipv4.ip_local_port_range=1024 65535
+    ulimits:
+      nofile:
+        hard: 65535
+        soft: 65535
+      nproc:
+        hard: 5000
+        soft: 5000
+  gateway:
+    cap_drop:
+    - ALL
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+        required: true
+      pgbouncer:
+        condition: service_healthy
+        required: true
+      redis:
+        condition: service_started
+        required: true
+    deploy:
+      mode: replicated
+      replicas: ${GATEWAY_REPLICAS:-3}
+      resources:
+        limits:
+          cpus: ${GATEWAY_CPU_LIMIT:-8}
+          memory: ${GATEWAY_MEM_LIMIT:-8G}
+        reservations:
+          cpus: ${GATEWAY_CPU_RESERVATION:-4}
+          memory: ${GATEWAY_MEM_RESERVATION:-4G}
+    environment:
+    - APP_DOMAIN=${APP_DOMAIN:-http://localhost:8080}
+    - HOST=${GATEWAY_HOST:-0.0.0.0}
+    - TRANSPORT_TYPE=streamablehttp
+    - GATEWAY_TOOL_NAME_SEPARATOR=${GATEWAY_TOOL_NAME_SEPARATOR:--}
+    - A2A_RUST_LISTEN_HTTP=${A2A_RUST_LISTEN_HTTP:-}
+    - A2A_RUST_LISTEN_UDS=${A2A_RUST_LISTEN_UDS:-}
+    - A2A_RUST_LOG=${A2A_RUST_LOG:-}
+    - A2A_RUST_REQUEST_TIMEOUT_MS=${A2A_RUST_REQUEST_TIMEOUT_MS:-}
+    - A2A_RUST_AUTH_SECRET=${A2A_RUST_AUTH_SECRET:-${AUTH_ENCRYPTION_SECRET:-}}
+    - A2A_RUST_BACKEND_BASE_URL=${A2A_RUST_BACKEND_BASE_URL:-http://127.0.0.1:4444}
+    - A2A_RUST_MAX_CONCURRENT=${A2A_RUST_MAX_CONCURRENT:-64}
+    - A2A_RUST_MAX_QUEUED=${A2A_RUST_MAX_QUEUED:-}
+    - A2A_RUST_CIRCUIT_FAILURE_THRESHOLD=${A2A_RUST_CIRCUIT_FAILURE_THRESHOLD:-5}
+    - A2A_RUST_CIRCUIT_COOLDOWN_SECS=${A2A_RUST_CIRCUIT_COOLDOWN_SECS:-30}
+    - A2A_RUST_REDIS_URL=${A2A_RUST_REDIS_URL:-${REDIS_URL:-}}
+    - A2A_RUST_L2_CACHE_TTL_SECS=${A2A_RUST_L2_CACHE_TTL_SECS:-300}
+    - A2A_RUST_CACHE_INVALIDATION_CHANNEL=${A2A_RUST_CACHE_INVALIDATION_CHANNEL:-mcpgw:a2a:invalidate}
+    - A2A_RUST_SESSION_ENABLED=${A2A_RUST_SESSION_ENABLED:-true}
+    - A2A_RUST_SESSION_TTL_SECS=${A2A_RUST_SESSION_TTL_SECS:-300}
+    - A2A_RUST_SESSION_FINGERPRINT_HEADERS=${A2A_RUST_SESSION_FINGERPRINT_HEADERS:-authorization,cookie,x-forwarded-for}
+    - A2A_RUST_EVENT_STORE_MAX_EVENTS=${A2A_RUST_EVENT_STORE_MAX_EVENTS:-1000}
+    - A2A_RUST_EVENT_STORE_TTL_SECS=${A2A_RUST_EVENT_STORE_TTL_SECS:-3600}
+    - A2A_RUST_EVENT_FLUSH_INTERVAL_MS=${A2A_RUST_EVENT_FLUSH_INTERVAL_MS:-1000}
+    - A2A_RUST_EVENT_FLUSH_BATCH_SIZE=${A2A_RUST_EVENT_FLUSH_BATCH_SIZE:-100}
+    - MCPGATEWAY_MCP_APPS_ENABLED=${MCPGATEWAY_MCP_APPS_ENABLED:-false}
+    - MCP_INBOUND_PROTOCOL_MODE=${MCP_INBOUND_PROTOCOL_MODE:-auto}
+    - MCPGATEWAY_WS_RELAY_ENABLED=${MCPGATEWAY_WS_RELAY_ENABLED:-false}
+    - MCPGATEWAY_REVERSE_PROXY_ENABLED=${MCPGATEWAY_REVERSE_PROXY_ENABLED:-false}
+    - ENABLE_METRICS=${ENABLE_METRICS:-true}
+    - SSRF_ALLOW_LOCALHOST=${SSRF_ALLOW_LOCALHOST:-true}
+    - SSRF_ALLOW_PRIVATE_NETWORKS=${SSRF_ALLOW_PRIVATE_NETWORKS:-true}
+    - SSRF_DNS_FAIL_CLOSED=${SSRF_DNS_FAIL_CLOSED:-false}
+    - DATABASE_URL=${DATABASE_URL:-postgresql+psycopg://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set in .env}@pgbouncer:6432/mcp}
+    - MCPGATEWAY_SKIP_MIGRATIONS=${MCPGATEWAY_SKIP_MIGRATIONS:-true}
+    - SQLALCHEMY_ECHO=false
+    - CACHE_TYPE=redis
+    - REDIS_URL=redis://redis:6379/0
+    - REDIS_PARSER=hiredis
+    - REDIS_MAX_CONNECTIONS=50
+    - REDIS_SOCKET_TIMEOUT=5.0
+    - REDIS_SOCKET_CONNECT_TIMEOUT=5.0
+    - REDIS_HEALTH_CHECK_INTERVAL=30
+    - REDIS_MAX_RETRIES=30
+    - REDIS_RETRY_INTERVAL_MS=2000
+    - REDIS_MAX_BACKOFF_SECONDS=30
+    - AUTH_CACHE_ENABLED=${AUTH_CACHE_ENABLED:-true}
+    - AUTH_CACHE_USER_TTL=300
+    - AUTH_CACHE_REVOCATION_TTL=120
+    - AUTH_CACHE_TEAM_TTL=300
+    - AUTH_CACHE_ROLE_TTL=300
+    - AUTH_CACHE_BATCH_QUERIES=true
+    - AUTH_CACHE_TEAMS_TTL=300
+    - REGISTRY_CACHE_ENABLED=true
+    - REGISTRY_CACHE_TOOLS_TTL=300
+    - REGISTRY_CACHE_PROMPTS_TTL=300
+    - REGISTRY_CACHE_RESOURCES_TTL=300
+    - REGISTRY_CACHE_AGENTS_TTL=300
+    - REGISTRY_CACHE_SERVERS_TTL=300
+    - REGISTRY_CACHE_GATEWAYS_TTL=300
+    - REGISTRY_CACHE_CATALOG_TTL=300
+    - ADMIN_STATS_CACHE_ENABLED=true
+    - ADMIN_STATS_CACHE_SYSTEM_TTL=60
+    - ADMIN_STATS_CACHE_OBSERVABILITY_TTL=30
+    - ADMIN_STATS_CACHE_TAGS_TTL=120
+    - ADMIN_STATS_CACHE_PLUGINS_TTL=120
+    - ADMIN_STATS_CACHE_PERFORMANCE_TTL=60
+    - TEAM_MEMBER_COUNT_CACHE_ENABLED=true
+    - TEAM_MEMBER_COUNT_CACHE_TTL=300
+    - METRICS_CACHE_ENABLED=true
+    - METRICS_CACHE_TTL_SECONDS=120
+    - HEALTH_CHECK_INTERVAL=300
+    - HEALTH_CHECK_TIMEOUT=5
+    - UNHEALTHY_THRESHOLD=3
+    - GATEWAY_VALIDATION_TIMEOUT=5
+    - MAX_CONCURRENT_HEALTH_CHECKS=10
+    - AUTO_REFRESH_SERVERS=true
+    - GATEWAY_AUTO_REFRESH_INTERVAL=300
+    - HOT_COLD_CLASSIFICATION_ENABLED=true
+    - JWT_ALGORITHM=HS256
+    - 'JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is not set. Run: make setup (if .env does not exist) or make init-secrets-patch-env (if .env exists)}'
+    - JWT_AUDIENCE=mcpgateway-api
+    - JWT_ISSUER=mcpgateway
+    - 'AUTH_ENCRYPTION_SECRET=${AUTH_ENCRYPTION_SECRET:?AUTH_ENCRYPTION_SECRET is not set. Run: make setup (if .env does not exist) or make init-secrets-patch-env (if .env exists)}'
+    - MCP_LIST_PAGE_SIZE=${MCP_LIST_PAGE_SIZE:-100}
+    - MCP_LIST_CURSOR_TTL_SECONDS=${MCP_LIST_CURSOR_TTL_SECONDS:-900}
+    - MCP_PROXY_LIST_MAX_SNAPSHOT_BYTES=${MCP_PROXY_LIST_MAX_SNAPSHOT_BYTES:-67108864}
+    - MCP_PROXY_LIST_MAX_TOTAL_BYTES=${MCP_PROXY_LIST_MAX_TOTAL_BYTES:-134217728}
+    - MCP_PROXY_LIST_MAX_COLLECTORS=${MCP_PROXY_LIST_MAX_COLLECTORS:-32}
+    - MCP_PROXY_LIST_MAX_SNAPSHOTS=${MCP_PROXY_LIST_MAX_SNAPSHOTS:-64}
+    - 'DEFAULT_USER_PASSWORD=${DEFAULT_USER_PASSWORD:?DEFAULT_USER_PASSWORD is not set. Run: make setup (if .env does not exist) or make init-secrets-patch-env (if .env exists)}'
+    - EMAIL_AUTH_ENABLED=true
+    - PROTECT_ALL_ADMINS=${PROTECT_ALL_ADMINS:-true}
+    - PLATFORM_ADMIN_EMAIL=${PLATFORM_ADMIN_EMAIL:-admin@example.com}
+    - 'PLATFORM_ADMIN_PASSWORD=${PLATFORM_ADMIN_PASSWORD:?PLATFORM_ADMIN_PASSWORD is not set. Run: make setup (if .env does not exist) or make init-secrets-patch-env (if .env exists)}'
+    - PASSWORD_CHANGE_ENFORCEMENT_ENABLED=${PASSWORD_CHANGE_ENFORCEMENT_ENABLED:-true}
+    - ACCOUNT_LOCKOUT_NOTIFICATION_ENABLED=${ACCOUNT_LOCKOUT_NOTIFICATION_ENABLED:-true}
+    - PASSWORD_RESET_ENABLED=${PASSWORD_RESET_ENABLED:-true}
+    - PASSWORD_RESET_TOKEN_EXPIRY_MINUTES=${PASSWORD_RESET_TOKEN_EXPIRY_MINUTES:-60}
+    - PASSWORD_RESET_RATE_LIMIT=${PASSWORD_RESET_RATE_LIMIT:-5}
+    - PASSWORD_RESET_RATE_WINDOW_MINUTES=${PASSWORD_RESET_RATE_WINDOW_MINUTES:-15}
+    - PASSWORD_RESET_INVALIDATE_SESSIONS=${PASSWORD_RESET_INVALIDATE_SESSIONS:-true}
+    - PASSWORD_RESET_MIN_RESPONSE_MS=${PASSWORD_RESET_MIN_RESPONSE_MS:-250}
+    - SMTP_ENABLED=${SMTP_ENABLED:-false}
+    - SMTP_HOST=${SMTP_HOST:-}
+    - SMTP_PORT=${SMTP_PORT:-587}
+    - SMTP_USER=${SMTP_USER:-}
+    - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+    - SMTP_FROM_EMAIL=${SMTP_FROM_EMAIL:-}
+    - SMTP_FROM_NAME=${SMTP_FROM_NAME:-ContextForge}
+    - SMTP_USE_TLS=${SMTP_USE_TLS:-true}
+    - SMTP_USE_SSL=${SMTP_USE_SSL:-false}
+    - SMTP_TIMEOUT_SECONDS=${SMTP_TIMEOUT_SECONDS:-15}
+    - SSO_ENABLED=${SSO_ENABLED:-false}
+    - SSO_KEYCLOAK_ENABLED=${SSO_KEYCLOAK_ENABLED:-false}
+    - SSO_KEYCLOAK_BASE_URL=${SSO_KEYCLOAK_BASE_URL:-http://keycloak:8080}
+    - SSO_KEYCLOAK_PUBLIC_BASE_URL=${SSO_KEYCLOAK_PUBLIC_BASE_URL:-}
+    - SSO_KEYCLOAK_REALM=${SSO_KEYCLOAK_REALM:-mcp-gateway}
+    - SSO_KEYCLOAK_CLIENT_ID=${SSO_KEYCLOAK_CLIENT_ID:-mcp-gateway}
+    - SSO_KEYCLOAK_CLIENT_SECRET=${SSO_KEYCLOAK_CLIENT_SECRET:-keycloak-dev-secret}
+    - SSO_KEYCLOAK_MAP_REALM_ROLES=${SSO_KEYCLOAK_MAP_REALM_ROLES:-true}
+    - SSO_KEYCLOAK_MAP_CLIENT_ROLES=${SSO_KEYCLOAK_MAP_CLIENT_ROLES:-false}
+    - SSO_KEYCLOAK_GROUPS_CLAIM=${SSO_KEYCLOAK_GROUPS_CLAIM:-groups}
+    - SSO_KEYCLOAK_ROLE_MAPPINGS=${SSO_KEYCLOAK_ROLE_MAPPINGS:-{}}
+    - SSO_KEYCLOAK_DEFAULT_ROLE=${SSO_KEYCLOAK_DEFAULT_ROLE:-}
+    - SSO_KEYCLOAK_RESOLVE_TEAM_SCOPE_TO_PERSONAL_TEAM=${SSO_KEYCLOAK_RESOLVE_TEAM_SCOPE_TO_PERSONAL_TEAM:-false}
+    - SSO_API_TOKEN_AUTH_ENABLED=${SSO_API_TOKEN_AUTH_ENABLED:-false}
+    - SSO_AUTO_CREATE_USERS=${SSO_AUTO_CREATE_USERS:-true}
+    - SSO_PRESERVE_ADMIN_AUTH=${SSO_PRESERVE_ADMIN_AUTH:-true}
+    - REQUIRE_TOKEN_EXPIRATION=${REQUIRE_TOKEN_EXPIRATION:-true}
+    - REQUIRE_JTI=${REQUIRE_JTI:-true}
+    - REQUIRE_USER_IN_DB=${REQUIRE_USER_IN_DB:-false}
+    - MCPGATEWAY_UI_ENABLED=true
+    - MCPGATEWAY_ADMIN_API_ENABLED=true
+    - MCPGATEWAY_UI_EMBEDDED=false
+    - MCPGATEWAY_UI_HIDE_SECTIONS=
+    - MCPGATEWAY_UI_HIDE_HEADER_ITEMS=
+    - MCPGATEWAY_UI_HIDE_SECTIONS_ADMIN=
+    - MCPGATEWAY_UI_HIDE_HEADER_ITEMS_ADMIN=
+    - ENVIRONMENT=${ENVIRONMENT:-development}
+    - SECURITY_HEADERS_ENABLED=true
+    - CORS_ALLOW_CREDENTIALS=true
+    - SECURE_COOKIES=false
+    - USE_STATEFUL_SESSIONS=true
+    - MCPGATEWAY_SESSION_AFFINITY_ENABLED=true
+    - PLUGINS_ENABLED=true
+    - PLUGINS_CONFIG_FILE=${PLUGINS_CONFIG_FILE:-plugins/config.yaml}
+    - PLUGINS_CAN_OVERRIDE_AUTH_HEADERS=${PLUGINS_CAN_OVERRIDE_AUTH_HEADERS:-false}
+    - PRIMARY_WORKER_ELECTION_BACKEND=${PRIMARY_WORKER_ELECTION_BACKEND:-filelock}
+    - PRIMARY_WORKER_REDIS_UNAVAILABLE_POLICY=${PRIMARY_WORKER_REDIS_UNAVAILABLE_POLICY:-fail_closed}
+    - STREAMABLE_HTTP_MAX_EVENTS_PER_STREAM=${STREAMABLE_HTTP_MAX_EVENTS_PER_STREAM:-100}
+    - MCPGATEWAY_CATALOG_ENABLED=true
+    - MCPGATEWAY_CATALOG_FILE=/app/mcp-catalog.yml
+    - AUTH_REQUIRED=true
+    - MCP_CLIENT_AUTH_ENABLED=true
+    - MCP_REQUIRE_AUTH=true
+    - TRUST_PROXY_AUTH=false
+    - LOG_LEVEL=${LOG_LEVEL:-ERROR}
+    - DISABLE_ACCESS_LOG=true
+    - TEMPLATES_AUTO_RELOAD=false
+    - STRUCTURED_LOGGING_DATABASE_ENABLED=false
+    - AUDIT_TRAIL_ENABLED=false
+    - SECURITY_LOGGING_ENABLED=false
+    - SECURITY_LOGGING_LEVEL=failures_only
+    - COMPRESSION_ENABLED=false
+    - VALIDATION_MIDDLEWARE_ENABLED=false
+    - JSON_SCHEMA_VALIDATION_STRICT=true
+    - TOOL_DESCRIPTION_FORBIDDEN_PATTERNS_ENABLED=${TOOL_DESCRIPTION_FORBIDDEN_PATTERNS_ENABLED:-true}
+    - TOOL_DESCRIPTION_FORBIDDEN_PATTERNS=${TOOL_DESCRIPTION_FORBIDDEN_PATTERNS:-["&&", ";", "||", "$(", "> ", "< "]}
+    - CORRELATION_ID_ENABLED=false
+    - LLMCHAT_ENABLED=true
+    - OBSERVABILITY_ENABLED=false
+    - DB_POOL_CLASS=queue
+    - DB_POOL_PRE_PING=true
+    - DB_POOL_SIZE=20
+    - DB_MAX_OVERFLOW=10
+    - DB_POOL_TIMEOUT=60
+    - DB_POOL_RECYCLE=60
+    - DB_MAX_RETRIES=30
+    - DB_RETRY_INTERVAL_MS=2000
+    - DB_MAX_BACKOFF_SECONDS=30
+    - TOOL_TIMEOUT=60
+    - MAX_TOOL_RETRIES=3
+    - TOOL_RATE_LIMIT=60000
+    - TOOL_CONCURRENT_LIMIT=1000
+    - RATE_LIMITING_ENABLED=${RATE_LIMITING_ENABLED:-false}
+    - FEDERATION_TIMEOUT=30
+    - HTTPX_MAX_CONNECTIONS=${HTTPX_MAX_CONNECTIONS:-500}
+    - HTTPX_MAX_KEEPALIVE_CONNECTIONS=${HTTPX_MAX_KEEPALIVE_CONNECTIONS:-300}
+    - HTTPX_KEEPALIVE_EXPIRY=30.0
+    - HTTPX_CONNECT_TIMEOUT=5.0
+    - HTTPX_READ_TIMEOUT=120.0
+    - HTTPX_WRITE_TIMEOUT=30.0
+    - HTTPX_POOL_TIMEOUT=10.0
+    - HTTPX_HTTP2_ENABLED=false
+    - HTTPX_ADMIN_READ_TIMEOUT=30.0
+    - GUNICORN_WORKERS=${GUNICORN_WORKERS:-17}
+    - GUNICORN_TIMEOUT=${GUNICORN_TIMEOUT:-120}
+    - GUNICORN_GRACEFUL_TIMEOUT=${GUNICORN_GRACEFUL_TIMEOUT:-60}
+    - GUNICORN_KEEP_ALIVE=${GUNICORN_KEEP_ALIVE:-30}
+    - GUNICORN_MAX_REQUESTS=${GUNICORN_MAX_REQUESTS:-1000000}
+    - GUNICORN_MAX_REQUESTS_JITTER=${GUNICORN_MAX_REQUESTS_JITTER:-100000}
+    - GUNICORN_BACKLOG=${GUNICORN_BACKLOG:-4096}
+    - MCP_SESSION_POOL_ENABLED=${MCP_SESSION_POOL_ENABLED:-true}
+    - MCP_SESSION_POOL_MAX_PER_KEY=10
+    - MCP_SESSION_POOL_TTL=300.0
+    - MCP_SESSION_POOL_HEALTH_CHECK_INTERVAL=60.0
+    - MCP_SESSION_POOL_ACQUIRE_TIMEOUT=60.0
+    - MCP_SESSION_POOL_CREATE_TIMEOUT=30.0
+    - MCP_SESSION_POOL_CIRCUIT_BREAKER_THRESHOLD=5
+    - MCP_SESSION_POOL_CIRCUIT_BREAKER_RESET=60.0
+    - MCP_SESSION_POOL_IDLE_EVICTION=600.0
+    - MCP_SESSION_POOL_TRANSPORT_TIMEOUT=30.0
+    - MCP_SESSION_POOL_EXPLICIT_HEALTH_RPC=false
+    - MCP_SESSION_POOL_HEALTH_CHECK_METHODS=["ping", "skip"]
+    - MCP_SESSION_POOL_HEALTH_CHECK_TIMEOUT=5.0
+    - MCP_SESSION_POOL_MAX_TOTAL_KEYS=0
+    - MCP_SESSION_POOL_MAX_TOTAL_SESSIONS=0
+    - MCP_SESSION_POOL_JWT_IDENTITY_EXTRACTION=true
+    - SSE_SEND_TIMEOUT=30.0
+    - SSE_RAPID_YIELD_WINDOW_MS=1000
+    - SSE_RAPID_YIELD_MAX=50
+    - DB_METRICS_RECORDING_ENABLED=${DB_METRICS_RECORDING_ENABLED:-true}
+    - LOG_FORMAT=${LOG_FORMAT:-text}
+    - OTEL_ENABLE_OBSERVABILITY=${OTEL_ENABLE_OBSERVABILITY:-false}
+    - OTEL_TRACES_EXPORTER=${OTEL_TRACES_EXPORTER:-otlp}
+    - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://tempo:4317}
+    - OTEL_EXPORTER_OTLP_PROTOCOL=${OTEL_EXPORTER_OTLP_PROTOCOL:-grpc}
+    - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-mcp-gateway}
+    - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES:-deployment.environment=docker,service.namespace=mcp}
+    - OTEL_SYSTEM_TRACES_ENABLED=${OTEL_SYSTEM_TRACES_ENABLED:-false}
+    - OTEL_HTTPX_INSTRUMENTATION_ENABLED=${OTEL_HTTPX_INSTRUMENTATION_ENABLED:-true}
+    - OTEL_SQLALCHEMY_INSTRUMENTATION_ENABLED=${OTEL_SQLALCHEMY_INSTRUMENTATION_ENABLED:-false}
+    - OTEL_REDIS_INSTRUMENTATION_ENABLED=${OTEL_REDIS_INSTRUMENTATION_ENABLED:-false}
+    extra_hosts:
+    - host.docker.internal:host-gateway
+    healthcheck:
+      interval: 30s
+      retries: 5
+      start_period: 30s
+      test:
+      - CMD
+      - python3
+      - -c
+      - import urllib.request; import json; resp = urllib.request.urlopen('http://localhost:4444/health', timeout=5); data = json.loads(resp.read()); exit(0 if data.get('status') == 'healthy' else 1)
+      timeout: 10s
+    image: ${GATEWAY_IMAGE:-ghcr.io/ibm/mcp-context-forge:v1.1.1}
+    networks:
+      mcpnet: null
+    privileged: false
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+    - no-new-privileges:true
+    - apparmor=docker-default
+    sysctls:
+    - net.ipv4.tcp_fin_timeout=15
+    - net.ipv4.ip_local_port_range=1024 65535
+    tmpfs:
+    - /tmp:size=100M,mode=1777
+    - /var/tmp:size=50M,mode=1777
+    - /run:size=10M,mode=0755
+    ulimits:
+      nofile:
+        hard: 65535
+        soft: 65535
+      nproc:
+        hard: 5000
+        soft: 5000
+  migration:
+    command:
+    - python
+    - -m
+    - mcpgateway.bootstrap_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: true
+    environment:
+    - DATABASE_URL=postgresql+psycopg://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set in .env}@postgres:5432/mcp
+    - GATEWAY_TOOL_NAME_SEPARATOR=${GATEWAY_TOOL_NAME_SEPARATOR:--}
+    - 'JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is not set. Run: make setup (first time) or make init-secrets-patch-env (if .env exists)}'
+    - BASIC_AUTH_USER=${BASIC_AUTH_USER:-admin}
+    - PLATFORM_ADMIN_EMAIL=${PLATFORM_ADMIN_EMAIL:-admin@example.com}
+    - 'PLATFORM_ADMIN_PASSWORD=${PLATFORM_ADMIN_PASSWORD:?PLATFORM_ADMIN_PASSWORD is not set. Run: make setup (if .env does not exist) or make init-secrets-patch-env (if .env exists)}'
+    - 'DEFAULT_USER_PASSWORD=${DEFAULT_USER_PASSWORD:?DEFAULT_USER_PASSWORD is not set. Run: make setup (if .env does not exist) or make init-secrets-patch-env (if .env exists)}'
+    - AUTH_REQUIRED=${AUTH_REQUIRED:-true}
+    - 'AUTH_ENCRYPTION_SECRET=${AUTH_ENCRYPTION_SECRET:?AUTH_ENCRYPTION_SECRET is not set. Run: make setup (if .env does not exist) or make init-secrets-patch-env (if .env exists)}'
+    - MCP_LIST_PAGE_SIZE=${MCP_LIST_PAGE_SIZE:-100}
+    - MCP_LIST_CURSOR_TTL_SECONDS=${MCP_LIST_CURSOR_TTL_SECONDS:-900}
+    - MCP_PROXY_LIST_MAX_SNAPSHOT_BYTES=${MCP_PROXY_LIST_MAX_SNAPSHOT_BYTES:-67108864}
+    - MCP_PROXY_LIST_MAX_TOTAL_BYTES=${MCP_PROXY_LIST_MAX_TOTAL_BYTES:-134217728}
+    - MCP_PROXY_LIST_MAX_COLLECTORS=${MCP_PROXY_LIST_MAX_COLLECTORS:-32}
+    - MCP_PROXY_LIST_MAX_SNAPSHOTS=${MCP_PROXY_LIST_MAX_SNAPSHOTS:-64}
+    - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    image: ${GATEWAY_IMAGE:-ghcr.io/ibm/mcp-context-forge:v1.1.1}
+    networks:
+      mcpnet: null
+    restart: 'no'
+  pgbouncer:
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: true
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 256M
+        reservations:
+          cpus: '0.5'
+          memory: 128M
+    environment:
+    - DATABASE_URL=postgres://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set in .env}@postgres:5432/mcp
+    - LISTEN_PORT=6432
+    - POOL_MODE=transaction
+    - MAX_CLIENT_CONN=5000
+    - DEFAULT_POOL_SIZE=600
+    - MIN_POOL_SIZE=100
+    - RESERVE_POOL_SIZE=150
+    - RESERVE_POOL_TIMEOUT=2
+    - MAX_DB_CONNECTIONS=700
+    - MAX_USER_CONNECTIONS=700
+    - SERVER_LIFETIME=3600
+    - SERVER_IDLE_TIMEOUT=600
+    - QUERY_WAIT_TIMEOUT=60
+    - CLIENT_IDLE_TIMEOUT=120
+    - SERVER_CONNECT_TIMEOUT=5
+    - SERVER_RESET_QUERY=DISCARD ALL
+    - SERVER_RESET_QUERY_ALWAYS=1
+    - IDLE_TRANSACTION_TIMEOUT=30
+    - AUTH_TYPE=scram-sha-256
+    healthcheck:
+      interval: 10s
+      retries: 3
+      start_period: 10s
+      test:
+      - CMD
+      - pg_isready
+      - -h
+      - localhost
+      - -p
+      - '6432'
+      timeout: 5s
+    image: edoburu/pgbouncer:latest
+    networks:
+      mcpnet: null
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        hard: 65536
+        soft: 65536
+      nproc:
+        hard: 5000
+        soft: 5000
+  postgres:
+    command:
+    - postgres
+    - -c
+    - max_connections=800
+    - -c
+    - shared_buffers=512MB
+    - -c
+    - work_mem=16MB
+    - -c
+    - effective_cache_size=1536MB
+    - -c
+    - maintenance_work_mem=128MB
+    - -c
+    - checkpoint_completion_target=0.9
+    - -c
+    - wal_buffers=16MB
+    - -c
+    - random_page_cost=1.1
+    - -c
+    - effective_io_concurrency=200
+    - -c
+    - max_worker_processes=8
+    - -c
+    - max_parallel_workers_per_gather=4
+    - -c
+    - max_parallel_workers=8
+    - -c
+    - idle_in_transaction_session_timeout=300s
+    - -c
+    - statement_timeout=120s
+    - -c
+    - synchronous_commit=off
+    - -c
+    - commit_delay=100
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '0.25'
+          memory: 512M
+    environment:
+    - POSTGRES_USER=postgres
+    - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set in .env}
+    - POSTGRES_DB=mcp
+    healthcheck:
+      interval: 30s
+      retries: 5
+      start_period: 20s
+      test:
+      - CMD-SHELL
+      - pg_isready -U $$POSTGRES_USER
+      timeout: 5s
+    image: postgres:18
+    networks:
+      mcpnet: null
+    shm_size: 256m
+    ulimits:
+      nofile:
+        hard: 8192
+        soft: 8192
+      nproc:
+        hard: 5000
+        soft: 5000
+    volumes:
+    - source: pgdata
+      target: /var/lib/postgresql
+      type: volume
+      volume: {}
+  redis:
+    command:
+    - redis-server
+    - --maxmemory
+    - 1gb
+    - --maxmemory-policy
+    - allkeys-lru
+    - --tcp-backlog
+    - '2048'
+    - --timeout
+    - '0'
+    - --tcp-keepalive
+    - '300'
+    - --maxclients
+    - '15000'
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+    healthcheck:
+      interval: 5s
+      retries: 10
+      start_period: 10s
+      test:
+      - CMD-SHELL
+      - redis-cli -p 6380 --tls --cacert /certs/ca.crt --insecure ping 2>/dev/null || redis-cli -p 6379 ping
+      timeout: 3s
+    image: redis:latest
+    networks:
+      mcpnet: null
+    ulimits:
+      nofile:
+        hard: 65536
+        soft: 65536
+      nproc:
+        hard: 5000
+        soft: 5000
+  web_ui:
+    depends_on:
+      gateway:
+        condition: service_healthy
+        required: true
+      web_ui_redis:
+        condition: service_healthy
+        required: true
+    environment:
+    - PORT=${WEB_UI_PORT:-3001}
+    - HOST=${WEB_UI_HOST:-0.0.0.0}
+    - CONTEXTFORGE_URL=${WEB_UI_CONTEXTFORGE_URL:-http://gateway:4444}
+    - COOKIE_SECURE=${WEB_UI_COOKIE_SECURE:-false}
+    - REDIS_URL=${WEB_UI_REDIS_URL:-redis://web_ui_redis:6379/0}
+    image: ${WEB_UI_IMAGE:-ghcr.io/contextforge-org/contextforge-web-ui:0.3.1@sha256:f223f74ffba8398e292348f633139302f68e3e6a5521ba3b0d59bde84c8cde8b}
+    networks:
+      mcpnet: null
+    ports:
+    - ${WEB_UI_PORT:-3001}:${WEB_UI_PORT:-3001}
+    restart: unless-stopped
+  web_ui_redis:
+    command:
+    - redis-server
+    - --appendonly
+    - 'yes'
+    healthcheck:
+      interval: 5s
+      retries: 10
+      start_period: 10s
+      test:
+      - CMD
+      - redis-cli
+      - ping
+      timeout: 3s
+    image: redis:latest
+    networks:
+      mcpnet: null
+    restart: unless-stopped
+    volumes:
+    - source: web_ui_redis_data
+      target: /data
+      type: volume
+      volume: {}
+  graylog_mcp:
+    build:
+      context: ../bridges/graylog
+    cap_drop:
+    - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 384M
+    environment:
+    - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+    - AUTH_ENCRYPTION_SECRET=${AUTH_ENCRYPTION_SECRET}
+    - PLATFORM_ADMIN_PASSWORD=${PLATFORM_ADMIN_PASSWORD}
+    - DEFAULT_USER_PASSWORD=${DEFAULT_USER_PASSWORD}
+    - GRAYLOG_BASE_URL_INSTANCE_1=${GRAYLOG_BASE_URL_INSTANCE_1:-}
+    - GRAYLOG_API_TOKEN_INSTANCE_1=${GRAYLOG_API_TOKEN_INSTANCE_1:-}
+    - GRAYLOG_LABEL_INSTANCE_1=${GRAYLOG_LABEL_INSTANCE_1:-production}
+    - DEBUG=${GRAYLOG_DEBUG:-false}
+    - GRAYLOG_BASE_URL_INSTANCE_2=${GRAYLOG_BASE_URL_INSTANCE_2:-}
+    - GRAYLOG_API_TOKEN_INSTANCE_2=${GRAYLOG_API_TOKEN_INSTANCE_2:-}
+    - GRAYLOG_LABEL_INSTANCE_2=${GRAYLOG_LABEL_INSTANCE_2:-production}
+    - DEBUG=${GRAYLOG_DEBUG:-false}
+    extra_hosts:
+    - host.docker.internal:host-gateway
+    image: local/graylog-mcp-bridge:1.0.4
+    networks:
+      mcpnet: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp
+    - /home/node
+  # Yahoo Finance MCP (github.com/narumiruna/yfinance-mcp, PyPI yfmcp). stdio only, so it runs
+  # behind the ContextForge stdio bridge: gateway -> http://yfinance_mcp:9000/mcp. No API key.
+  yfinance_mcp:
+    build:
+      context: ../bridges/yfinance
+    cap_drop:
+    - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+    environment:
+    - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+    - AUTH_ENCRYPTION_SECRET=${AUTH_ENCRYPTION_SECRET}
+    - PLATFORM_ADMIN_PASSWORD=${PLATFORM_ADMIN_PASSWORD}
+    - DEFAULT_USER_PASSWORD=${DEFAULT_USER_PASSWORD}
+    image: local/yfinance-mcp-bridge:0.14.1
+    networks:
+      mcpnet: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp
+    - /home/app:uid=10001,gid=10001
+  # Official MongoDB MCP server (github.com/mongodb-js/mongodb-mcp-server). It speaks
+  # Streamable HTTP natively, so no stdio bridge is needed: gateway -> http://mongodb_mcp:3000/mcp
+  mongodb_mcp:
+    cap_drop:
+    - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+    environment:
+    - MDB_MCP_TRANSPORT=http
+    - MDB_MCP_HTTP_HOST=0.0.0.0
+    - MDB_MCP_HTTP_PORT=3000
+    # Required to listen on 0.0.0.0. Safe here: no host port is published, only mcpnet can reach it.
+    - MDB_MCP_DANGEROUS_HOST_BINDING=true
+    - MDB_MCP_HTTP_RESPONSE_TYPE=json
+    - MDB_MCP_CONNECTION_STRING=${MONGODB_CONNECTION_STRING:-}
+    - MDB_MCP_READ_ONLY=${MONGODB_READ_ONLY:-true}
+    - MDB_MCP_MAX_DOCUMENTS_PER_QUERY=${MONGODB_MAX_DOCUMENTS_PER_QUERY:-100}
+    - MDB_MCP_TELEMETRY=disabled
+    - MDB_MCP_LOGGERS=stderr,mcp
+    extra_hosts:
+    - host.docker.internal:host-gateway
+    image: mongodb/mongodb-mcp-server:3.3.0
+    networks:
+      mcpnet: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp
+    - /home/mcp:uid=100,gid=101
+  # Jenkins MCP servers (github.com/lanbaoshen/mcp-jenkins), official image, one container
+  # per Jenkins instance. Native Streamable HTTP, no bridge:
+  #   test -> http://jenkins_test_mcp:9887/mcp   (gateway name jenkins_test, tools jenkins-test-*)
+  #   prod -> http://jenkins_prod_mcp:9887/mcp   (gateway name jenkins_prod, tools jenkins-prod-*)
+  # --read-only hides every write-tagged tool (build_item, stop_build, cancel_queue_item,
+  # submit_input, run_groovy_script, ...). Remove it per service only if Claude should trigger builds.
+  jenkins_test_mcp:
+    cap_drop:
+    - ALL
+    command:
+    - --transport
+    - streamable-http
+    - --host
+    - 0.0.0.0
+    - --port
+    - '9887'
+    - --read-only
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+    environment:
+    - JENKINS_URL=${JENKINS_TEST_URL:-}
+    - JENKINS_USERNAME=${JENKINS_TEST_USERNAME:-}
+    - JENKINS_PASSWORD=${JENKINS_TEST_PASSWORD:-}
+    - JENKINS_TIMEOUT=${JENKINS_TEST_TIMEOUT:-10}
+    - JENKINS_VERIFY_SSL=${JENKINS_TEST_VERIFY_SSL:-true}
+    extra_hosts:
+    - host.docker.internal:host-gateway
+    image: ghcr.io/lanbaoshen/mcp-jenkins:3.6.0
+    networks:
+      mcpnet: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp
+    - /home/appuser:uid=10001,gid=10001
+  jenkins_prod_mcp:
+    cap_drop:
+    - ALL
+    command:
+    - --transport
+    - streamable-http
+    - --host
+    - 0.0.0.0
+    - --port
+    - '9887'
+    - --read-only
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+    environment:
+    - JENKINS_URL=${JENKINS_PROD_URL:-}
+    - JENKINS_USERNAME=${JENKINS_PROD_USERNAME:-}
+    - JENKINS_PASSWORD=${JENKINS_PROD_PASSWORD:-}
+    - JENKINS_TIMEOUT=${JENKINS_PROD_TIMEOUT:-10}
+    - JENKINS_VERIFY_SSL=${JENKINS_PROD_VERIFY_SSL:-true}
+    extra_hosts:
+    - host.docker.internal:host-gateway
+    image: ghcr.io/lanbaoshen/mcp-jenkins:3.6.0
+    networks:
+      mcpnet: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp
+    - /home/appuser:uid=10001,gid=10001
+networks:
+  mcpnet:
+    driver: bridge
+volumes:
+  pgdata: {}
+  web_ui_redis_data: {}

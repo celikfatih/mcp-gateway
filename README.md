@@ -1,0 +1,244 @@
+# Local ContextForge MCP Gateway
+
+A central gateway for the company's MCP servers. Clients such as Claude Code connect to **one URL**. Adding, removing or regrouping MCP servers happens in the gateway, so client configs never change.
+
+- Gateway: IBM ContextForge **v1.1.1** (prebuilt image `ghcr.io/ibm/mcp-context-forge:v1.1.1`)
+- Stack: nginx, gateway, PgBouncer, **Postgres 18**, **Redis**, plus the new Web UI. This is the full production-style stack, derived from upstream's `docker-compose.yml` and trimmed to the services we run.
+- Entry points:
+  - **http://localhost:8080**, for MCP clients and the API (nginx)
+  - **http://localhost:3001**, the Web UI
+
+```
+Claude Code ──HTTP+Bearer──▶ nginx :8080 ──▶ gateway ──▶ graylog_mcp  (Node graylog-mcp, stdio bridge)
+                                                 ├──▶ yfinance_mcp (Python yfmcp, stdio bridge)
+                                                 ├──▶ mongodb_mcp  (official MongoDB MCP, native HTTP)
+                                                 ├──▶ jenkins_test_mcp  (mcp-jenkins → test Jenkins, native HTTP)
+                                                 └──▶ jenkins_prod_mcp  (mcp-jenkins → prod Jenkins, native HTTP)
+                                   gateway ──▶ PgBouncer ──▶ Postgres   ·   Redis (cache)
+Browser ──▶ web_ui :3001 ──▶ gateway                 (web_ui_redis: UI sessions)
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `deploy/docker-compose.yml` | The whole stack (Compose project name `contextforge`) |
+| `deploy/.env` | Secrets, sizing, Graylog settings. **chmod 600, git-ignored.** |
+| `deploy/.env.claude-token` | 90-day API token for Claude Code (git-ignored) |
+| `deploy/bootstrap.sh` | Registers our MCP servers and rebuilds `company-tools`. Safe to re-run. |
+| `deploy/nginx/` | nginx image (config copied from upstream `infra/nginx`) |
+| `bridges/graylog/Dockerfile` | Image for the Graylog MCP server: Node + the stdio→HTTP bridge |
+| `bridges/yfinance/Dockerfile` | Image for the Yahoo Finance MCP server: Python + the stdio→HTTP bridge |
+
+Gateway plugins and the server catalog come from inside the image. The repo copies were identical, so nothing is mounted.
+
+## Day-to-day
+
+Run all commands from `deploy/`. If `docker` isn't found, run `export PATH="$HOME/.docker/bin:$PATH"` first.
+
+| Task | Command |
+|---|---|
+| Start | `docker compose up -d` |
+| Status | `docker compose ps` |
+| Logs | `docker compose logs -f gateway` |
+| Stop (keep data) | `docker compose down` |
+| Wipe everything (DB too) | `docker compose down -v`, then `docker compose up -d && ./bootstrap.sh --token` |
+| Re-register servers / rebuild `company-tools` | `./bootstrap.sh` |
+| Health | `curl localhost:8080/health` |
+
+- **Web UI: http://localhost:3001** (v0.3.1). Log in with `PLATFORM_ADMIN_EMAIL` / `PLATFORM_ADMIN_PASSWORD` from `deploy/.env`.
+- Legacy Admin UI (deprecated): http://localhost:8080/admin. It's still on as a fallback, with the same login. Below, "UI → X" means the matching page in either UI.
+- API docs: http://localhost:8080/docs
+
+## Current inventory
+
+| Kind | Name | Upstream URL (inside the Docker network) |
+|---|---|---|
+| Gateway (stdio bridge, Node) | `graylog` | `http://graylog_mcp:9000/mcp`: [lcaliani/graylog-mcp](https://github.com/lcaliani/graylog-mcp) 1.0.4 |
+| Gateway (stdio bridge, Python) | `yfinance` | `http://yfinance_mcp:9000/mcp`: [narumiruna/yfinance-mcp](https://github.com/narumiruna/yfinance-mcp) (`yfmcp` 0.14.1), public Yahoo Finance data, no key |
+| Gateway (native HTTP) | `mongodb` | `http://mongodb_mcp:3000/mcp`: [mongodb-js/mongodb-mcp-server](https://github.com/mongodb-js/mongodb-mcp-server) 3.3.0, official image, read-only |
+| Gateway (native HTTP) | `jenkins_test` | `http://jenkins_test_mcp:9887/mcp`: [lanbaoshen/mcp-jenkins](https://github.com/lanbaoshen/mcp-jenkins) 3.6.0 → test Jenkins, read-only |
+| Gateway (native HTTP) | `jenkins_prod` | `http://jenkins_prod_mcp:9887/mcp`: same image → production Jenkins, read-only |
+| Virtual server | **`company-tools`** | **`/servers/932b1bc307b040f0991886bfeead1047/mcp`**: what Claude Code uses. The ID is fixed by `bootstrap.sh`. |
+
+## Adding MCP servers
+
+### A) Remote HTTP/SSE server (SaaS or an internal service)
+1. Add a `"name|https://…/mcp"` line to `GATEWAYS` in `bootstrap.sh`, then run `./bootstrap.sh`. Or use UI → MCP Servers → Add.
+2. For an upstream that needs credentials, set its auth (bearer, header or OAuth) in the UI. The gateway stores the credentials encrypted with `AUTH_ENCRYPTION_SECRET`. Clients never see them.
+
+To reach a service on this Mac, use `http://host.docker.internal:<port>/…`.
+
+### B) Local stdio server (`uvx`, `npx`)
+The gateway only connects over HTTP. Each stdio server therefore runs in its own container, where `mcpgateway.translate` exposes it at `http://<service>:9000/mcp`.
+
+- **`uvx` (Python) servers:** add a service like this to `docker-compose.yml`, changing the name and the `--stdio` command. Pin the server's version.
+  ```yaml
+    my_python_mcp:
+      image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+      command: [uv, run, --no-project, --with, mcp-contextforge-gateway==1.1.1,
+                python, -m, mcpgateway.translate,
+                --stdio, "uvx some-mcp-server==1.2.3 --some-flag",
+                --expose-streamable-http, --host, 0.0.0.0, --port, '9000', --stateless]
+      environment:
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      - AUTH_ENCRYPTION_SECRET=${AUTH_ENCRYPTION_SECRET}
+      - PLATFORM_ADMIN_PASSWORD=${PLATFORM_ADMIN_PASSWORD}
+      - DEFAULT_USER_PASSWORD=${DEFAULT_USER_PASSWORD}
+      networks: [mcpnet]
+      restart: unless-stopped
+  ```
+  It downloads the packages on each container start. For faster, offline-safe starts, build an image instead, like `bridges/graylog/`.
+- **`npx` (Node) servers:** copy `bridges/graylog/` (Node 22 + uv + translate, everything installed at build time), then add a service like `graylog_mcp`.
+- **The server's own settings** (API keys, URLs) go in the service's `environment:`, with their values in `deploy/.env`. `translate` passes its environment through to the server.
+- **Secrets:** `translate` loads the gateway's settings, so each bridge needs `JWT_SECRET_KEY`, `AUTH_ENCRYPTION_SECRET`, `PLATFORM_ADMIN_PASSWORD` and `DEFAULT_USER_PASSWORD`. Copy them from an existing bridge.
+
+Then run `docker compose up -d <service>`, add it to `GATEWAYS` in `bootstrap.sh`, and run `./bootstrap.sh`.
+
+### Graylog
+1. Set these in `deploy/.env`:
+   - `GRAYLOG_BASE_URL_INSTANCE_1`: as seen from a container. For a Graylog on this Mac, use `http://host.docker.internal:9000`.
+   - `GRAYLOG_API_TOKEN_INSTANCE_1`: from a read-only Graylog user.
+   - `GRAYLOG_LABEL_INSTANCE_1` (optional).
+2. Restart the bridge:
+   ```bash
+   docker compose up -d graylog_mcp
+   ```
+3. Refresh the gateway's tool list: UI → MCP Servers → `graylog` → **Refresh**. The tool's description and `instance` choices are built from the configured instances.
+
+More details:
+- **More instances:** use `_INSTANCE_2`, `_3`, and so on. Add a matching line for each one under `graylog_mcp.environment`.
+- **Upgrade:** bump the version in `bridges/graylog/Dockerfile`, then run `docker compose up -d --build graylog_mcp`.
+- **Debug:** set `DEBUG=true` in the service env, then run `docker compose logs -f graylog_mcp`.
+
+### Yahoo Finance
+[narumiruna/yfinance-mcp](https://github.com/narumiruna/yfinance-mcp) (PyPI `yfmcp`), listed on mcpmarket.com as "Yahoo Finance". It only speaks stdio, so `bridges/yfinance/` builds an image with the server and the stdio→HTTP bridge in two separate Python venvs.
+
+- **No setup needed:** it reads public Yahoo Finance data through the `yfinance` library, so there are no keys or `.env` settings.
+- **15 tools** (`yfinance-yfinance-*`): quotes and company info, price history and charts (WebP images), financial statements, analyst targets, estimates and rating changes, news, search, sector rankings, screeners, options, holders, fund holdings.
+- **Data caveat:** `yfinance` uses Yahoo's unofficial endpoints. Data can be delayed, Yahoo may rate-limit heavy use, and an endpoint change can break tools until `yfmcp` is updated. Yahoo's terms allow personal use; check before using the data in a product.
+- **Upgrade:** bump `yfmcp==` in `bridges/yfinance/Dockerfile` and the image tag in `docker-compose.yml`, then `docker compose up -d --build yfinance_mcp && ./bootstrap.sh`.
+- **Logs:** `docker compose logs -f yfinance_mcp`
+
+### MongoDB
+Runs MongoDB's official image `mongodb/mongodb-mcp-server:3.3.0`. It speaks Streamable HTTP itself, so there's no stdio bridge.
+
+1. Set these in `deploy/.env`:
+   - `MONGODB_CONNECTION_STRING`: as seen from a container, e.g. `mongodb://user:pass@10.0.0.5:27017/mydb?authSource=admin`. For a MongoDB on this Mac, use `host.docker.internal` instead of `localhost`. Use a read-only DB user.
+   - `MONGODB_READ_ONLY` (default `true`): only find, aggregate, count and metadata tools are exposed. Set `false` to also expose insert, update, delete and drop tools.
+2. Apply it:
+   ```bash
+   docker compose up -d mongodb_mcp
+   ```
+3. If you changed `MONGODB_READ_ONLY`, the tool list changes. Run `./bootstrap.sh` (or UI → MCP Servers → `mongodb` → **Refresh**, then re-run `./bootstrap.sh` to update `company-tools`).
+
+More details:
+- Tools take a `connectionId`. The connection string from `.env` is `preconfigured`.
+- **Several databases:** replace `MDB_MCP_CONNECTION_STRING` in the service env with `MDB_MCP_CONNECTION_STRINGS={"test":"mongodb://…","prod":"mongodb://…"}`. Each key becomes a `connectionId`.
+- Telemetry to MongoDB is turned off. Server-side JavaScript is off by default.
+- `MDB_MCP_DANGEROUS_HOST_BINDING=true` is needed to listen inside the container. No host port is published, so only the gateway can reach it.
+- **Upgrade:** bump the image tag in `docker-compose.yml`, then `docker compose up -d mongodb_mcp && ./bootstrap.sh`.
+- **Logs:** `docker compose logs -f mongodb_mcp`
+
+### Jenkins (test and production)
+Two containers from the same image `ghcr.io/lanbaoshen/mcp-jenkins:3.6.0`, one per Jenkins instance. Native Streamable HTTP, no bridge.
+
+| Instance | Service | Gateway name | Tools Claude sees | `.env` settings |
+|---|---|---|---|---|
+| Test | `jenkins_test_mcp` | `jenkins_test` | `jenkins-test-*` (27) | `JENKINS_TEST_URL`, `JENKINS_TEST_USERNAME`, `JENKINS_TEST_PASSWORD` |
+| Production | `jenkins_prod_mcp` | `jenkins_prod` | `jenkins-prod-*` (27) | `JENKINS_PROD_URL`, `JENKINS_PROD_USERNAME`, `JENKINS_PROD_PASSWORD` |
+
+1. Fill in the settings in `deploy/.env`:
+   - URL as seen from a container, no trailing slash. For a Jenkins on this Mac, use `http://host.docker.internal:<port>`.
+   - Username and the user's normal password. An API token also works in the password field. Prefer a read-only user.
+   - Wrap the password in single quotes if it contains `$`, `#` or spaces, e.g. `JENKINS_PROD_PASSWORD='pa$$w#rd'`.
+   - Optional per instance: `JENKINS_<TEST|PROD>_TIMEOUT` (default 10 s), `JENKINS_<TEST|PROD>_VERIFY_SSL=false` for a self-signed certificate.
+2. Apply it:
+   ```bash
+   docker compose up -d jenkins_test_mcp jenkins_prod_mcp
+   ```
+
+More details:
+- **Read-only:** both services run with `--read-only`, which hides every write tool: `build_item`, `stop_build`, `cancel_queue_item`, `submit_input` and `run_groovy_script` (arbitrary code on Jenkins). The read tools cover jobs, builds, console output, test reports, queue, nodes, views and plugins.
+- **Allowing builds on one instance:** remove `--read-only` from that service's `command:` in `docker-compose.yml`, run `docker compose up -d <service>`, then `./bootstrap.sh`. The Jenkins user's own permissions still apply.
+- **A third instance:** copy a service block with a new name and `JENKINS_<NAME>_*` settings, add a `"jenkins_<name>|http://jenkins_<name>_mcp:9887/mcp"` line to `GATEWAYS` in `bootstrap.sh`, then `docker compose up -d` and `./bootstrap.sh`.
+- **Upgrade:** bump the image tag in both services, then `docker compose up -d jenkins_test_mcp jenkins_prod_mcp && ./bootstrap.sh`.
+- **Logs:** `docker compose logs -f jenkins_test_mcp` (or `jenkins_prod_mcp`)
+
+### C) Group tools into virtual servers
+A virtual server picks a subset of the tools from all gateways and exposes them at one endpoint. `bootstrap.sh` puts every tool from its `GATEWAYS` list into `company-tools`. You can also edit it in UI → Virtual Servers, but a re-run of `bootstrap.sh` rebuilds it.
+
+## Admin token for API calls
+```bash
+cd deploy && set -a && . ./.env && set +a
+ADMIN_TOKEN=$(docker compose exec -T gateway python3 -m mcpgateway.utils.create_jwt_token \
+  --username "$PLATFORM_ADMIN_EMAIL" --exp 60 --secret "$JWT_SECRET_KEY" | tail -1)
+```
+`--exp` is in minutes.
+
+## Connect Claude Code (terminal and desktop app)
+
+Claude Code uses one config for both the terminal CLI and the **Code** tab in the Claude desktop app.
+
+| Value | Where to get it |
+|---|---|
+| URL | `http://localhost:8080/servers/932b1bc307b040f0991886bfeead1047/mcp` |
+| Token | `cut -d= -f2- deploy/.env.claude-token` (or create one in UI → API Tokens) |
+
+The transport is **HTTP (Streamable HTTP)**, and the token goes in the `Authorization: Bearer <token>` header.
+
+### Option 1: User scope (all your projects)
+**With the CLI:**
+```bash
+claude mcp add --transport http --scope user contextforge \
+  http://localhost:8080/servers/932b1bc307b040f0991886bfeead1047/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+**Or by hand:** add this under the top-level `mcpServers` object in `~/.claude.json`. Close Claude Code first, because it rewrites this file while running.
+```json
+"contextforge": {
+  "type": "http",
+  "url": "http://localhost:8080/servers/932b1bc307b040f0991886bfeead1047/mcp",
+  "headers": { "Authorization": "Bearer <token>" }
+}
+```
+
+### Option 2: Project scope (`.mcp.json`, shareable)
+```json
+{
+  "mcpServers": {
+    "contextforge": {
+      "type": "http",
+      "url": "${CONTEXTFORGE_URL:-http://localhost:8080/servers/932b1bc307b040f0991886bfeead1047/mcp}",
+      "headers": { "Authorization": "Bearer ${CONTEXTFORGE_TOKEN}" }
+    }
+  }
+}
+```
+Each person exports `CONTEXTFORGE_TOKEN` in their shell profile. The desktop app may not inherit `~/.zshrc` variables when you launch it from the Dock. If you get a 401 there but the terminal works, use Option 1, or put the variable in the `env` block of `~/.claude/settings.json`.
+
+### Verify
+1. Start a new Claude Code session.
+2. Run `/mcp`. `contextforge` should show as **connected** with all `company-tools` tools (graylog, yfinance, mongodb, jenkins-test, jenkins-prod).
+3. Ask something that uses a tool, e.g. "List the MongoDB connections" or "Show the last 5 minutes of Graylog test logs".
+
+### Troubleshooting
+| Symptom | Cause / fix |
+|---|---|
+| `401 Unauthorized` | The token is missing or wrong, or it expired or was revoked. A DB wipe also invalidates it. Run `./bootstrap.sh --token`. |
+| Connection refused | The stack is down. Run `cd deploy && docker compose up -d`. |
+| Connected but 0 tools | The token is scoped to public resources. Keep `company-tools` public. |
+| New tools don't appear | Run `./bootstrap.sh`, then start a new Claude Code session. |
+
+## Upgrading ContextForge
+1. Read the upstream release notes: https://github.com/IBM/mcp-context-forge/releases
+2. Set `GATEWAY_IMAGE=ghcr.io/ibm/mcp-context-forge:vX.Y.Z` in `deploy/.env`.
+3. Bump `mcp-contextforge-gateway==X.Y.Z` in `bridges/graylog/Dockerfile` and `bridges/yfinance/Dockerfile` (and in any `uvx` bridge you added).
+4. Compare upstream's `docker-compose.yml` for that tag with ours, mainly the gateway env vars and new required secrets. Copy over anything relevant.
+5. Run `docker compose pull && docker compose up -d --build`. The `migration` service upgrades the database.
+
+## Notes
+- **Sizing:** upstream defaults target a performance rig. `.env` scales down to 1 gateway replica, 2 workers, and roughly 3 GB in total.
+- **Before teammates use it:** run it on a shared host behind TLS, give each person their own token (UI → Users / API Tokens), and keep `JWT_SECRET_KEY` private.
+- **Legacy UI:** to turn it off, add `MCPGATEWAY_UI_ENABLED=false` to the gateway env. Keep `MCPGATEWAY_ADMIN_API_ENABLED=true`, because the new UI and the scripts use the API.
