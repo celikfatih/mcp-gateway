@@ -5,7 +5,7 @@
 #   nginx :8080 -> gateway -> pgbouncer -> postgres      (+ redis cache)
 #   web_ui :3001 (+ web_ui_redis)                         new Web UI
 #   graylog_mcp, yfinance_mcp                             stdio -> HTTP MCP bridges
-#   mongodb_mcp, jenkins_test_mcp, jenkins_prod_mcp       native HTTP MCP servers
+#   dbhub_mcp, mongodb_mcp, jenkins_test_mcp, jenkins_prod_mcp   native HTTP MCP servers
 #
 # Upgrade: bump GATEWAY_IMAGE in .env (and mcp-contextforge-gateway in bridges/graylog),
 # then compare with the upstream docker-compose.yml release notes.
@@ -649,6 +649,70 @@ services:
     tmpfs:
     - /tmp
     - /home/app:uid=10001,gid=10001
+  # DBHub (github.com/bytebase/dbhub): one server, many named SQL databases (MySQL, Postgres, ...).
+  # Databases are configured only in .env as DBHUB_<ID>_<FIELD>. dbhub_config renders them into
+  # dbhub.toml on a private volume before dbhub_mcp starts. When .env changes, `docker compose up -d`
+  # re-runs dbhub_config and restarts dbhub_mcp (depends_on restart: true).
+  # Native Streamable HTTP: gateway -> http://dbhub_mcp:8080/mcp
+  dbhub_config:
+    cap_drop:
+    - ALL
+    entrypoint:
+    - node
+    - /render/render-config.mjs
+    - /home/node/dbhub.toml
+    # Reads the whole .env but only writes the DBHUB_* settings out, then exits.
+    env_file:
+    - .env
+    image: bytebase/dbhub:2.1.0
+    network_mode: none
+    read_only: true
+    restart: 'no'
+    security_opt:
+    - no-new-privileges:true
+    user: '1000:1000'
+    volumes:
+    - ./dbhub/render-config.mjs:/render/render-config.mjs:ro
+    # Mounted at /home/node so the new volume is owned by the node user (uid 1000).
+    - dbhub_config:/home/node
+  dbhub_mcp:
+    cap_drop:
+    - ALL
+    command:
+    - --config
+    - /config/dbhub.toml
+    - --transport
+    - http
+    - --port
+    - '8080'
+    # DNS-rebinding guard: the gateway connects with Host "dbhub_mcp".
+    - --allowed-hosts
+    - dbhub_mcp
+    depends_on:
+      dbhub_config:
+        condition: service_completed_successfully
+        restart: true
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+    extra_hosts:
+    - host.docker.internal:host-gateway
+    image: bytebase/dbhub:2.1.0
+    init: true
+    networks:
+      mcpnet: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp
+    - /home/node:uid=1000,gid=1000
+    user: '1000:1000'
+    volumes:
+    - dbhub_config:/config:ro
   # Official MongoDB MCP server (github.com/mongodb-js/mongodb-mcp-server). It speaks
   # Streamable HTTP natively, so no stdio bridge is needed: gateway -> http://mongodb_mcp:3000/mcp
   mongodb_mcp:
@@ -761,5 +825,6 @@ networks:
   mcpnet:
     driver: bridge
 volumes:
+  dbhub_config: {}
   pgdata: {}
   web_ui_redis_data: {}

@@ -11,6 +11,7 @@ A central gateway for the company's MCP servers. Clients such as Claude Code con
 ```
 Claude Code ──HTTP+Bearer──▶ nginx :8080 ──▶ gateway ──▶ graylog_mcp  (Node graylog-mcp, stdio bridge)
                                                  ├──▶ yfinance_mcp (Python yfmcp, stdio bridge)
+                                                 ├──▶ dbhub_mcp    (DBHub, many named SQL databases, native HTTP)
                                                  ├──▶ mongodb_mcp  (official MongoDB MCP, native HTTP)
                                                  ├──▶ jenkins_test_mcp  (mcp-jenkins → test Jenkins, native HTTP)
                                                  └──▶ jenkins_prod_mcp  (mcp-jenkins → prod Jenkins, native HTTP)
@@ -23,9 +24,10 @@ Browser ──▶ web_ui :3001 ──▶ gateway                 (web_ui_redis: 
 | Path | What |
 |---|---|
 | `deploy/docker-compose.yml` | The whole stack (Compose project name `contextforge`) |
-| `deploy/.env` | Secrets, sizing, Graylog settings. **chmod 600, git-ignored.** |
+| `deploy/.env` | All secrets and settings, including every SQL database for DBHub. The single place for values. **chmod 600, git-ignored.** |
 | `deploy/.env.claude-token` | 90-day API token for Claude Code (git-ignored) |
 | `deploy/bootstrap.sh` | Registers our MCP servers and rebuilds `company-tools`. Safe to re-run. |
+| `deploy/dbhub/render-config.mjs` | Builds DBHub's config from the `DBHUB_*` settings in `.env` |
 | `deploy/nginx/` | nginx image (config copied from upstream `infra/nginx`) |
 | `bridges/graylog/Dockerfile` | Image for the Graylog MCP server: Node + the stdio→HTTP bridge |
 | `bridges/yfinance/Dockerfile` | Image for the Yahoo Finance MCP server: Python + the stdio→HTTP bridge |
@@ -56,6 +58,7 @@ Run all commands from `deploy/`. If `docker` isn't found, run `export PATH="$HOM
 |---|---|---|
 | Gateway (stdio bridge, Node) | `graylog` | `http://graylog_mcp:9000/mcp`: [lcaliani/graylog-mcp](https://github.com/lcaliani/graylog-mcp) 1.0.4 |
 | Gateway (stdio bridge, Python) | `yfinance` | `http://yfinance_mcp:9000/mcp`: [narumiruna/yfinance-mcp](https://github.com/narumiruna/yfinance-mcp) (`yfmcp` 0.14.1), public Yahoo Finance data, no key |
+| Gateway (native HTTP) | `dbhub` | `http://dbhub_mcp:8080/mcp`: [bytebase/dbhub](https://github.com/bytebase/dbhub) 2.1.0, one container for all SQL databases (MySQL, Postgres, …), read-only |
 | Gateway (native HTTP) | `mongodb` | `http://mongodb_mcp:3000/mcp`: [mongodb-js/mongodb-mcp-server](https://github.com/mongodb-js/mongodb-mcp-server) 3.3.0, official image, read-only |
 | Gateway (native HTTP) | `jenkins_test` | `http://jenkins_test_mcp:9887/mcp`: [lanbaoshen/mcp-jenkins](https://github.com/lanbaoshen/mcp-jenkins) 3.6.0 → test Jenkins, read-only |
 | Gateway (native HTTP) | `jenkins_prod` | `http://jenkins_prod_mcp:9887/mcp`: same image → production Jenkins, read-only |
@@ -120,6 +123,59 @@ More details:
 - **Upgrade:** bump `yfmcp==` in `bridges/yfinance/Dockerfile` and the image tag in `docker-compose.yml`, then `docker compose up -d --build yfinance_mcp && ./bootstrap.sh`.
 - **Logs:** `docker compose logs -f yfinance_mcp`
 
+### SQL databases (DBHub)
+[bytebase/dbhub](https://github.com/bytebase/dbhub) serves **many named databases from one container**. Databases are configured **only in `deploy/.env`**, one group of `DBHUB_<ID>_<FIELD>` variables per database. Claude gets two tools per database, named after the id:
+
+| Tool | What it does |
+|---|---|
+| `dbhub-execute-sql-<id>` | Runs SQL on that database. Read-only, max 200 rows. |
+| `dbhub-search-objects-<id>` | Lists schemas, tables, columns, indexes, procedures. |
+
+Supported: MySQL, MariaDB, PostgreSQL, SQL Server.
+
+**Adding a database:** add a group to `deploy/.env` (a commented example is at the end of the file):
+```bash
+DBHUB_ORDERS_TYPE=mysql
+DBHUB_ORDERS_HOST=10.0.0.10
+DBHUB_ORDERS_PORT=3306
+DBHUB_ORDERS_DATABASE=orders
+DBHUB_ORDERS_USER=mcp_readonly
+DBHUB_ORDERS_PASSWORD='...'
+DBHUB_ORDERS_DESCRIPTION=Order service, test env: orders, order_items, shipments
+```
+Then, from `deploy/`:
+```bash
+docker compose up -d && ./bootstrap.sh
+```
+`bootstrap.sh` prints which databases were loaded, e.g. `DBHub config: databases orders, payments`.
+
+| Field | Required | Default / notes |
+|---|---|---|
+| `HOST`, `DATABASE`, `USER`, `PASSWORD` | yes | `HOST` as seen from a container: `host.docker.internal` for a database on this Mac |
+| `TYPE` | no | `mysql`. Also `mariadb`, `postgres`, `sqlserver` |
+| `PORT` | no | the type's default port |
+| `DESCRIPTION` | no, but recommended | Which service, which environment, main tables. Claude uses it to pick the right database. |
+| `SSLMODE` | no | `disable` or `require` |
+| `MAX_ROWS` | no | `200`. Keeps results under the gateway's 1 MB limit. |
+| `QUERY_TIMEOUT`, `CONNECTION_TIMEOUT` | no | `30` and `10` seconds |
+| `READONLY` | no | `true`. Set `false` only if Claude should write to that database. |
+
+- **The id** is the part between `DBHUB_` and the field name, and can contain underscores: `DBHUB_PAYMENT_SERVICE_HOST` gives tools `dbhub-execute-sql-payment-service`.
+- **Changing or removing** a database works the same way: edit or delete its lines in `.env`, then `docker compose up -d && ./bootstrap.sh`.
+- **Values with `$`, `#` or spaces** go in single quotes, e.g. a password `'p@ss$#1 x'`. Unquoted values with spaces (like `DESCRIPTION`) are fine.
+
+**How it works:** `.env` is read by a one-shot `dbhub_config` service. It runs [`deploy/dbhub/render-config.mjs`](deploy/dbhub/render-config.mjs), which writes DBHub's `dbhub.toml` onto a private volume (readable only by DBHub's user) and exits. DBHub then starts with that file. Compose re-runs both whenever `.env` changes. Only `dbhub_config` sees the whole `.env`; it has no network access. DBHub itself only gets its database settings, not the gateway's secrets.
+
+**Rules and behaviour**
+- **One DB user per database, read-only, with rights only on that database.** Tested: with separate users, `execute-sql-orders` can't read the payments schema (`SELECT command denied`). `READONLY=true` also blocks writes (tested: `DELETE` is refused, and MySQL runs the query in a read-only transaction), but it is a guardrail, not a permission boundary.
+- **A broken entry is skipped, not fatal.** A missing required field or a non-numeric port skips that database only. `docker compose up` and the other databases are unaffected, and `bootstrap.sh` prints e.g. `DBHub config: SKIPPED orders: DBHUB_ORDERS_PORT must be a number`.
+- **An unreachable database** fails only its own tool calls (connections are lazy). The server and other databases keep working.
+- **Naming:** with a single database, DBHub leaves the id off the tool names (`dbhub-execute-sql`). With two or more, every tool gets `-<id>`. With none, a harmless in-memory placeholder keeps DBHub running.
+- **Validation policy:** ContextForge refuses tools whose description contains shell-like characters. DBHub's `max_rows` text contains a `;` ("200 rows; capped…"), so `bootstrap.sh` gives the `dbhub` gateway its own policy without the `;` check. All the other checks (`&&`, `||`, `$(`, `> `, `< `) stay.
+- **Why not benborla/mcp-server-mysql:** it supports one MySQL server per process ("multi-DB" there means several schemas on the same server). Named connections are an open, unmerged feature request (#141).
+- **Upgrade:** bump the image tag on both `dbhub_config` and `dbhub_mcp` in `docker-compose.yml`, then `docker compose up -d && ./bootstrap.sh`.
+- **Logs:** `docker compose logs dbhub_config` (what was loaded or skipped), `docker compose logs -f dbhub_mcp` (sources, tools and query errors).
+
 ### MongoDB
 Runs MongoDB's official image `mongodb/mongodb-mcp-server:3.3.0`. It speaks Streamable HTTP itself, so there's no stdio bridge.
 
@@ -170,9 +226,9 @@ A virtual server picks a subset of the tools from all gateways and exposes them 
 
 ## Admin token for API calls
 ```bash
-cd deploy && set -a && . ./.env && set +a
-ADMIN_TOKEN=$(docker compose exec -T gateway python3 -m mcpgateway.utils.create_jwt_token \
-  --username "$PLATFORM_ADMIN_EMAIL" --exp 60 --secret "$JWT_SECRET_KEY" | tail -1)
+cd deploy
+ADMIN_TOKEN=$(docker compose exec -T gateway sh -c \
+  'python3 -m mcpgateway.utils.create_jwt_token --username "$PLATFORM_ADMIN_EMAIL" --exp 60 --secret "$JWT_SECRET_KEY"' | tail -1)
 ```
 `--exp` is in minutes.
 
@@ -220,7 +276,7 @@ Each person exports `CONTEXTFORGE_TOKEN` in their shell profile. The desktop app
 
 ### Verify
 1. Start a new Claude Code session.
-2. Run `/mcp`. `contextforge` should show as **connected** with all `company-tools` tools (graylog, yfinance, mongodb, jenkins-test, jenkins-prod).
+2. Run `/mcp`. `contextforge` should show as **connected** with all `company-tools` tools (graylog, yfinance, dbhub, mongodb, jenkins-test, jenkins-prod).
 3. Ask something that uses a tool, e.g. "List the MongoDB connections" or "Show the last 5 minutes of Graylog test logs".
 
 ### Troubleshooting
