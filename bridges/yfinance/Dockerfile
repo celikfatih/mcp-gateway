@@ -14,11 +14,16 @@ RUN uv venv /opt/translate \
 RUN uv venv /opt/yfmcp \
  && uv pip install --python /opt/yfmcp/bin/python --no-cache yfmcp==0.14.1
 
+# The bridge keeps running (answering 500) if the MCP server dies, e.g. when it runs out of memory.
+# This wrapper stops the bridge too, so Docker's restart policy brings both back.
+RUN printf '#!/bin/sh\n"$@"\necho "MCP server exited with code $?, stopping the bridge" >&2\nkill -TERM "$PPID"\n' \
+      > /usr/local/bin/stop-bridge-on-exit && chmod +x /usr/local/bin/stop-bridge-on-exit
+
 RUN useradd --create-home --uid 10001 app
 USER app
 # matplotlib (charts) and yfinance write caches under $HOME; both are tmpfs in compose.
 ENV MPLCONFIGDIR=/tmp/matplotlib
 EXPOSE 9000
 ENTRYPOINT ["/opt/translate/bin/python", "-m", "mcpgateway.translate", \
-            "--stdio", "/opt/yfmcp/bin/yfmcp", \
+            "--stdio", "stop-bridge-on-exit /opt/yfmcp/bin/yfmcp", \
             "--expose-streamable-http", "--host", "0.0.0.0", "--port", "9000", "--stateless"]

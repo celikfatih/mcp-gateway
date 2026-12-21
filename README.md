@@ -11,6 +11,8 @@ A central gateway for the company's MCP servers. Clients such as Claude Code con
 ```
 Claude Code ──HTTP+Bearer──▶ nginx :8080 ──▶ gateway ──▶ graylog_mcp  (Node graylog-mcp, stdio bridge)
                                                  ├──▶ yfinance_mcp (Python yfmcp, stdio bridge)
+                                                 ├──▶ alpaca_mcp   (Alpaca Trading API, native HTTP, paper + read-only by default)
+                                                 ├──▶ stitch.googleapis.com (Google Stitch UI design, remote)
                                                  ├──▶ dbhub_mcp    (DBHub, many named SQL databases, native HTTP)
                                                  ├──▶ mongodb_mcp  (official MongoDB MCP, native HTTP)
                                                  ├──▶ jenkins_test_mcp  (mcp-jenkins → test Jenkins, native HTTP)
@@ -30,6 +32,7 @@ Browser ──▶ web_ui :3001 ──▶ gateway                 (web_ui_redis: 
 | `deploy/dbhub/render-config.mjs` | Builds DBHub's config from the `DBHUB_*` settings in `.env` |
 | `deploy/nginx/` | nginx image (config copied from upstream `infra/nginx`) |
 | `bridges/graylog/Dockerfile` | Image for the Graylog MCP server: Node + the stdio→HTTP bridge |
+| `bridges/alpaca/` | Image for the Alpaca MCP server (`serve.py` starts it for the gateway) |
 | `bridges/yfinance/Dockerfile` | Image for the Yahoo Finance MCP server: Python + the stdio→HTTP bridge |
 
 Gateway plugins and the server catalog come from inside the image. The repo copies were identical, so nothing is mounted.
@@ -58,6 +61,8 @@ Run all commands from `deploy/`. If `docker` isn't found, run `export PATH="$HOM
 |---|---|---|
 | Gateway (stdio bridge, Node) | `graylog` | `http://graylog_mcp:9000/mcp`: [lcaliani/graylog-mcp](https://github.com/lcaliani/graylog-mcp) 1.0.4 |
 | Gateway (stdio bridge, Python) | `yfinance` | `http://yfinance_mcp:9000/mcp`: [narumiruna/yfinance-mcp](https://github.com/narumiruna/yfinance-mcp) (`yfmcp` 0.14.1), public Yahoo Finance data, no key |
+| Gateway (native HTTP) | `alpaca` | `http://alpaca_mcp:8000/mcp`: [alpacahq/alpaca-mcp-server](https://github.com/alpacahq/alpaca-mcp-server) 2.4.1, paper trading, trading tools off. Registered once keys are set. |
+| Gateway (remote) | `stitch` | `https://stitch.googleapis.com/mcp`: Google Stitch UI design, 18 tools. Registered once `STITCH_API_KEY` is set. |
 | Gateway (native HTTP) | `dbhub` | `http://dbhub_mcp:8080/mcp`: [bytebase/dbhub](https://github.com/bytebase/dbhub) 2.1.0, one container for all SQL databases (MySQL, Postgres, …), read-only |
 | Gateway (native HTTP) | `mongodb` | `http://mongodb_mcp:3000/mcp`: [mongodb-js/mongodb-mcp-server](https://github.com/mongodb-js/mongodb-mcp-server) 3.3.0, official image, read-only |
 | Gateway (native HTTP) | `jenkins_test` | `http://jenkins_test_mcp:9887/mcp`: [lanbaoshen/mcp-jenkins](https://github.com/lanbaoshen/mcp-jenkins) 3.6.0 → test Jenkins, read-only |
@@ -122,6 +127,43 @@ More details:
 - **Data caveat:** `yfinance` uses Yahoo's unofficial endpoints. Data can be delayed, Yahoo may rate-limit heavy use, and an endpoint change can break tools until `yfmcp` is updated. Yahoo's terms allow personal use; check before using the data in a product.
 - **Upgrade:** bump `yfmcp==` in `bridges/yfinance/Dockerfile` and the image tag in `docker-compose.yml`, then `docker compose up -d --build yfinance_mcp && ./bootstrap.sh`.
 - **Logs:** `docker compose logs -f yfinance_mcp`
+
+### Alpaca (trading and market data)
+[alpacahq/alpaca-mcp-server](https://github.com/alpacahq/alpaca-mcp-server), Alpaca's official server ([docs](https://docs.alpaca.markets/us/docs/trading-api-mcp)). It speaks Streamable HTTP itself; `bridges/alpaca/` builds it at a pinned version.
+
+**Safe by default:** **paper trading**, and **every tool that moves money is switched off in the gateway**: placing, replacing and cancelling orders, closing positions, exercising options and changing account config. Claude can read the account, positions, orders, portfolio history and market data (stocks, crypto, options, news).
+
+1. Set these in `deploy/.env`:
+   - `ALPACA_API_KEY`, `ALPACA_SECRET_KEY`: from https://app.alpaca.markets. Paper and live accounts have different keys.
+   - `ALPACA_PAPER_TRADE` (default `true`): `false` connects to the **live** account (real money).
+   - `ALPACA_ALLOW_TRADING` (default `false`): `true` also switches the trading tools on.
+   - `ALPACA_TOOLSETS` (optional): which groups the server loads. Default `account,trading,assets,stock-data,crypto-data,options-data,corporate-actions,news`. `trading` is needed to read positions and orders.
+2. Apply it:
+   ```bash
+   docker compose up -d && ./bootstrap.sh
+   ```
+
+More details:
+- **How trading tools are switched off:** `bootstrap.sh` keeps only tools whose name starts with `get-`, `list-`, `search-` or `fetch-`, and switches every other Alpaca tool off in the gateway. A switched-off tool can't be called at all ("Tool not found"). This is deny-by-default, so write tools added in later versions stay off too. Run `./bootstrap.sh` after every change.
+- **Without keys** the container idles with a message instead of crash-looping, and `bootstrap.sh` prints `gateway alpaca: NOT reachable, skipped`. Once the keys are in `.env`, `docker compose up -d && ./bootstrap.sh` registers it.
+- **Turning trading on** is a deliberate two-step choice: `ALPACA_ALLOW_TRADING=true`, and for real money also `ALPACA_PAPER_TRADE=false`. Claude Code still asks before each tool call unless you've allowed it.
+- **5 documentation helpers** (`search_alpaca_docs`, `fetch_alpaca_doc` and similar) and `update_account_config` are also refused by ContextForge's global description policy (shell-like characters). That policy is kept strict for this server on purpose.
+- **Host check:** the server rejects unknown `Host` headers (DNS-rebinding guard). `serve.py` adds `alpaca_mcp` to its allow list; other hosts are still rejected (tested).
+- **Upgrade:** bump `alpaca-mcp-server==` in `bridges/alpaca/Dockerfile` and the image tag in `docker-compose.yml`, then `docker compose up -d --build alpaca_mcp && ./bootstrap.sh`. Check the release notes: tool names changed completely between v1 and v2.
+- **Logs:** `docker compose logs -f alpaca_mcp` (shows paper or LIVE and the toolsets at start).
+
+### Google Stitch (UI design)
+Google's remote server ([docs](https://stitch.google.com/docs/mcp/setup)), so there is no container. It creates and edits Stitch projects, screens and design systems.
+
+1. In Stitch, open **Settings → API Keys → Create API Key** and put the key in `deploy/.env` as `STITCH_API_KEY`.
+2. Run `./bootstrap.sh`. It should print `gateway stitch: registered` and `stitch: API key accepted`.
+
+More details:
+- **One shared account:** everyone using this gateway works in the Stitch account that owns the key. Prompts and uploaded designs go to Google.
+- **Write tools are on,** including `delete_project`.
+- **Key changes:** edit `.env` and re-run `./bootstrap.sh`. An empty key removes Stitch from the gateway.
+- **A rejected key** shows up in Claude only as `MCP server error: Server returned an error response`. Run `./bootstrap.sh` to see whether the key is accepted.
+- **Slow calls:** generating screens takes minutes. The gateway allows 300 seconds per call (`TOOL_TIMEOUT` in `.env`). If you raise it, also keep `MCPGATEWAY_POOL_RPC_FORWARD_TIMEOUT` (default 330) higher.
 
 ### SQL databases (DBHub)
 [bytebase/dbhub](https://github.com/bytebase/dbhub) serves **many named databases from one container**. Databases are configured **only in `deploy/.env`**, one group of `DBHUB_<ID>_<FIELD>` variables per database. Claude gets two tools per database, named after the id:
@@ -276,7 +318,7 @@ Each person exports `CONTEXTFORGE_TOKEN` in their shell profile. The desktop app
 
 ### Verify
 1. Start a new Claude Code session.
-2. Run `/mcp`. `contextforge` should show as **connected** with all `company-tools` tools (graylog, yfinance, dbhub, mongodb, jenkins-test, jenkins-prod).
+2. Run `/mcp`. `contextforge` should show as **connected** with all `company-tools` tools (graylog, yfinance, alpaca, stitch, dbhub, mongodb, jenkins-test, jenkins-prod).
 3. Ask something that uses a tool, e.g. "List the MongoDB connections" or "Show the last 5 minutes of Graylog test logs".
 
 ### Troubleshooting
@@ -285,6 +327,8 @@ Each person exports `CONTEXTFORGE_TOKEN` in their shell profile. The desktop app
 | `401 Unauthorized` | The token is missing or wrong, or it expired or was revoked. A DB wipe also invalidates it. Run `./bootstrap.sh --token`. |
 | Connection refused | The stack is down. Run `cd deploy && docker compose up -d`. |
 | Connected but 0 tools | The token is scoped to public resources. Keep `company-tools` public. |
+| A long call never returns | `docker compose logs gateway \| grep 'Timeout forwarding'`. If it matches, raise `MCPGATEWAY_POOL_RPC_FORWARD_TIMEOUT` above the call's duration. |
+| Graylog or Yahoo Finance calls fail | The bridge restarts itself if its server dies. Look for `MCP server exited` in `docker compose logs graylog_mcp`; code 137 usually means out of memory, so raise its `memory` limit in `docker-compose.yml`. |
 | New tools don't appear | Run `./bootstrap.sh`, then start a new Claude Code session. |
 
 ## Upgrading ContextForge

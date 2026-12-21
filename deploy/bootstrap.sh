@@ -21,6 +21,7 @@ GATEWAYS=(
   "yfinance|http://yfinance_mcp:9000/mcp"
   "jenkins_test|http://jenkins_test_mcp:9887/mcp"
   "jenkins_prod|http://jenkins_prod_mcp:9887/mcp"
+  "alpaca|http://alpaca_mcp:8000/mcp"
 )
 
 # Minted inside the gateway container, which already has the admin email and JWT secret.
@@ -33,11 +34,65 @@ for entry in "${GATEWAYS[@]}"; do
   name=${entry%%|*}; url=${entry#*|}
   if [[ " $existing " == *" $name "* ]]; then
     echo "gateway $name: already registered"
-  else
-    api "$BASE/gateways" -d "{\"name\":\"$name\",\"url\":\"$url\",\"transport\":\"STREAMABLEHTTP\"}" >/dev/null
+  elif api "$BASE/gateways" -d "{\"name\":\"$name\",\"url\":\"$url\",\"transport\":\"STREAMABLEHTTP\"}" >/dev/null; then
     echo "gateway $name: registered"
+  else
+    # E.g. alpaca idles until its keys are in .env. Re-run bootstrap once it is up.
+    echo "gateway $name: NOT reachable, skipped (check: docker compose logs ${url#http://} )" | sed -E 's/:[0-9]+\/mcp//'
   fi
 done
+
+# Stitch: remote Google server, authenticated with STITCH_API_KEY from .env. The key is re-sent on
+# every run so a rotated key takes effect, and passed on stdin so it never shows in the process list.
+STITCH_URL=https://stitch.googleapis.com/mcp
+stitch_key=$(docker compose config --environment 2>/dev/null | sed -n 's/^STITCH_API_KEY=//p')
+stitch_id=$(api "$BASE/gateways?limit=0" | python3 -c 'import sys,json;print(next((g["id"] for g in json.load(sys.stdin) if g["name"]=="stitch"),""))')
+if [[ -z "$stitch_key" ]]; then
+  [[ -z "$stitch_id" ]] || api -X DELETE "$BASE/gateways/$stitch_id" >/dev/null
+  echo "gateway stitch: skipped (STITCH_API_KEY is empty in .env)"
+else
+  if STITCH_KEY="$stitch_key" python3 -c '
+import json, os, sys
+print(json.dumps({"name": "stitch", "url": sys.argv[1], "transport": "STREAMABLEHTTP", "auth_type": "authheaders",
+                  "auth_headers": [{"key": "X-Goog-Api-Key", "value": os.environ["STITCH_KEY"]}]}))' "$STITCH_URL" \
+    | api -X "$([[ -n "$stitch_id" ]] && echo PUT || echo POST)" "$BASE/gateways${stitch_id:+/$stitch_id}" -d @- >/dev/null; then
+    echo "gateway stitch: registered"
+  else
+    echo "gateway stitch: registration FAILED, skipped"
+  fi
+  # Stitch lists its tools for any key, so check the key with a real read call.
+  code=$(printf 'X-Goog-Api-Key: %s\n' "$stitch_key" | curl -s -m 30 -o /dev/null -w '%{http_code}' -H @- \
+    -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' "$STITCH_URL" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}' || true)
+  [[ "$code" == 200 ]] && echo "  stitch: API key accepted" || echo "  stitch: API key REJECTED (HTTP $code), check STITCH_API_KEY"
+fi
+
+# Alpaca: switch off every tool that is not a read (get/list/search/fetch) unless
+# ALPACA_ALLOW_TRADING=true. Deny by default, so new write tools in later versions stay off too.
+allow_trading=$(docker compose config --format json alpaca_mcp 2>/dev/null \
+  | python3 -c 'import sys,json;e=json.load(sys.stdin)["services"]["alpaca_mcp"]["environment"];print(str(e.get("ALPACA_ALLOW_TRADING","false")).lower())' 2>/dev/null || echo false)
+api "$BASE/tools?limit=0&include_inactive=true" | python3 -c '
+import sys, json
+allow = sys.argv[1] == "true"
+for t in json.load(sys.stdin):
+    n = t["name"]
+    if not n.startswith("alpaca-"):
+        continue
+    # Read tools are left as the gateway has them (some are refused by the validation policy).
+    if n[len("alpaca-"):].startswith(("get-", "list-", "search-", "fetch-")):
+        continue
+    want = allow
+    if bool(t.get("enabled")) != want:
+        print(t["id"], "true" if want else "false", n)' "$allow_trading" \
+| while read -r id want tname; do
+    if api -X POST "$BASE/tools/$id/state?activate=$want" >/dev/null; then
+      echo "  alpaca: $tname -> $([[ $want == true ]] && echo on || echo OFF)"
+    else
+      # E.g. update_account_config, which the gateway's description policy refuses to switch on.
+      echo "  alpaca: $tname -> could not switch $([[ $want == true ]] && echo on || echo OFF)"
+    fi
+  done
+echo "alpaca: trading tools $([[ $allow_trading == true ]] && echo ENABLED || echo 'off (read-only)')"
 
 # Per-gateway tool validation policy (CEL, true = allowed). Overrides the global
 # TOOL_DESCRIPTION_FORBIDDEN_PATTERNS for that gateway only.
@@ -57,7 +112,7 @@ set_policy dbhub '!(description.contains("&&") || description.contains("||") || 
 
 # company-tools = every tool from the gateways above
 sleep 2
-prefixes=$(printf '%s\n' "${GATEWAYS[@]}" | cut -d'|' -f1 | tr '_' '-' | paste -sd, -)
+prefixes=$(printf '%s\n' "${GATEWAYS[@]}" stitch | cut -d'|' -f1 | tr '_' '-' | paste -sd, -)
 # limit=0 = no pagination (the API returns only 50 tools by default)
 tool_ids=$(api "$BASE/tools?limit=0" | python3 -c '
 import sys, json

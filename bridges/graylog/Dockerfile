@@ -16,8 +16,13 @@ RUN uv venv --python 3.12 /opt/translate \
 # The MCP server itself, pinned (source reviewed: only calls the configured Graylog URLs)
 RUN npm install -g --omit=dev @lcaliani/graylog-mcp-server@1.0.4 && npm cache clean --force
 
+# The bridge keeps running (answering 500) if the MCP server dies, e.g. when it runs out of memory.
+# This wrapper stops the bridge too, so Docker's restart policy brings both back.
+RUN printf '#!/bin/sh\n"$@"\necho "MCP server exited with code $?, stopping the bridge" >&2\nkill -TERM "$PPID"\n' \
+      > /usr/local/bin/stop-bridge-on-exit && chmod +x /usr/local/bin/stop-bridge-on-exit
+
 USER node
 EXPOSE 9000
 ENTRYPOINT ["/opt/translate/bin/python", "-m", "mcpgateway.translate", \
-            "--stdio", "graylog-mcp-server", \
+            "--stdio", "stop-bridge-on-exit graylog-mcp-server", \
             "--expose-streamable-http", "--host", "0.0.0.0", "--port", "9000", "--stateless"]

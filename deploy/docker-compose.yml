@@ -5,7 +5,7 @@
 #   nginx :8080 -> gateway -> pgbouncer -> postgres      (+ redis cache)
 #   web_ui :3001 (+ web_ui_redis)                         new Web UI
 #   graylog_mcp, yfinance_mcp                             stdio -> HTTP MCP bridges
-#   dbhub_mcp, mongodb_mcp, jenkins_test_mcp, jenkins_prod_mcp   native HTTP MCP servers
+#   alpaca_mcp, dbhub_mcp, mongodb_mcp, jenkins_test_mcp, jenkins_prod_mcp   native HTTP MCP servers
 #
 # Upgrade: bump GATEWAY_IMAGE in .env (and mcp-contextforge-gateway in bridges/graylog),
 # then compare with the upstream docker-compose.yml release notes.
@@ -222,6 +222,8 @@ services:
     - SECURE_COOKIES=false
     - USE_STATEFUL_SESSIONS=true
     - MCPGATEWAY_SESSION_AFFINITY_ENABLED=true
+    # Default 30s: longer calls that land on the other worker lose their answer. Keep above TOOL_TIMEOUT.
+    - MCPGATEWAY_POOL_RPC_FORWARD_TIMEOUT=${MCPGATEWAY_POOL_RPC_FORWARD_TIMEOUT:-330}
     - PLUGINS_ENABLED=true
     - PLUGINS_CONFIG_FILE=${PLUGINS_CONFIG_FILE:-plugins/config.yaml}
     - PLUGINS_CAN_OVERRIDE_AUTH_HEADERS=${PLUGINS_CAN_OVERRIDE_AUTH_HEADERS:-false}
@@ -258,7 +260,8 @@ services:
     - DB_MAX_RETRIES=30
     - DB_RETRY_INTERVAL_MS=2000
     - DB_MAX_BACKOFF_SECONDS=30
-    - TOOL_TIMEOUT=60
+    # Stitch design generation takes minutes; the gateway has no working per-tool timeout for MCP tools.
+    - TOOL_TIMEOUT=${TOOL_TIMEOUT:-300}
     - MAX_TOOL_RETRIES=3
     - TOOL_RATE_LIMIT=60000
     - TOOL_CONCURRENT_LIMIT=1000
@@ -596,7 +599,7 @@ services:
       resources:
         limits:
           cpus: '0.5'
-          memory: 384M
+          memory: 1G
     environment:
     - JWT_SECRET_KEY=${JWT_SECRET_KEY}
     - AUTH_ENCRYPTION_SECRET=${AUTH_ENCRYPTION_SECRET}
@@ -633,13 +636,44 @@ services:
       resources:
         limits:
           cpus: '0.5'
-          memory: 512M
+          memory: 1G
     environment:
     - JWT_SECRET_KEY=${JWT_SECRET_KEY}
     - AUTH_ENCRYPTION_SECRET=${AUTH_ENCRYPTION_SECRET}
     - PLATFORM_ADMIN_PASSWORD=${PLATFORM_ADMIN_PASSWORD}
     - DEFAULT_USER_PASSWORD=${DEFAULT_USER_PASSWORD}
     image: local/yfinance-mcp-bridge:0.14.1
+    networks:
+      mcpnet: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp
+    - /home/app:uid=10001,gid=10001
+  # Alpaca Trading API MCP (github.com/alpacahq/alpaca-mcp-server). Native Streamable HTTP:
+  # gateway -> http://alpaca_mcp:8000/mcp. Paper trading by default. Tools that move money
+  # (orders, cancels, closing positions, exercise, account config) are switched off in the
+  # gateway by bootstrap.sh unless ALPACA_ALLOW_TRADING=true.
+  alpaca_mcp:
+    build:
+      context: ../bridges/alpaca
+    cap_drop:
+    - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 384M
+    environment:
+    - ALPACA_API_KEY=${ALPACA_API_KEY:-}
+    - ALPACA_SECRET_KEY=${ALPACA_SECRET_KEY:-}
+    - ALPACA_PAPER_TRADE=${ALPACA_PAPER_TRADE:-true}
+    - ALPACA_TOOLSETS=${ALPACA_TOOLSETS:-account,trading,assets,stock-data,crypto-data,options-data,corporate-actions,news}
+    # Read by bootstrap.sh (not by the server): keep trading tools switched off unless "true".
+    - ALPACA_ALLOW_TRADING=${ALPACA_ALLOW_TRADING:-false}
+    image: local/alpaca-mcp:2.4.1
     networks:
       mcpnet: null
     read_only: true
