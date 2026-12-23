@@ -22,6 +22,7 @@ GATEWAYS=(
   "jenkins_test|http://jenkins_test_mcp:9887/mcp"
   "jenkins_prod|http://jenkins_prod_mcp:9887/mcp"
   "alpaca|http://alpaca_mcp:8000/mcp"
+  "council|http://council_mcp:8000/mcp"
 )
 
 # Minted inside the gateway container, which already has the admin email and JWT secret.

@@ -13,6 +13,7 @@ Claude Code ──HTTP+Bearer──▶ nginx :8080 ──▶ gateway ──▶ g
                                                  ├──▶ yfinance_mcp (Python yfmcp, stdio bridge)
                                                  ├──▶ alpaca_mcp   (Alpaca Trading API, native HTTP, paper + read-only by default)
                                                  ├──▶ stitch.googleapis.com (Google Stitch UI design, remote)
+                                                 ├──▶ council_mcp  (Council of High Intelligence, native HTTP, built from a local repo)
                                                  ├──▶ dbhub_mcp    (DBHub, many named SQL databases, native HTTP)
                                                  ├──▶ mongodb_mcp  (official MongoDB MCP, native HTTP)
                                                  ├──▶ jenkins_test_mcp  (mcp-jenkins → test Jenkins, native HTTP)
@@ -33,6 +34,7 @@ Browser ──▶ web_ui :3001 ──▶ gateway                 (web_ui_redis: 
 | `deploy/nginx/` | nginx image (config copied from upstream `infra/nginx`) |
 | `bridges/graylog/Dockerfile` | Image for the Graylog MCP server: Node + the stdio→HTTP bridge |
 | `bridges/alpaca/` | Image for the Alpaca MCP server (`serve.py` starts it for the gateway) |
+| `bridges/council/` | Image for the council MCP server, built from the `council-of-high-intelligence` repo |
 | `bridges/yfinance/Dockerfile` | Image for the Yahoo Finance MCP server: Python + the stdio→HTTP bridge |
 
 Gateway plugins and the server catalog come from inside the image. The repo copies were identical, so nothing is mounted.
@@ -63,6 +65,7 @@ Run all commands from `deploy/`. If `docker` isn't found, run `export PATH="$HOM
 | Gateway (stdio bridge, Python) | `yfinance` | `http://yfinance_mcp:9000/mcp`: [narumiruna/yfinance-mcp](https://github.com/narumiruna/yfinance-mcp) (`yfmcp` 0.14.1), public Yahoo Finance data, no key |
 | Gateway (native HTTP) | `alpaca` | `http://alpaca_mcp:8000/mcp`: [alpacahq/alpaca-mcp-server](https://github.com/alpacahq/alpaca-mcp-server) 2.4.1, paper trading, trading tools off. Registered once keys are set. |
 | Gateway (remote) | `stitch` | `https://stitch.googleapis.com/mcp`: Google Stitch UI design, 18 tools. Registered once `STITCH_API_KEY` is set. |
+| Gateway (native HTTP) | `council` | `http://council_mcp:8000/mcp`: Council of High Intelligence 1.2.0, 18 tools, no keys. |
 | Gateway (native HTTP) | `dbhub` | `http://dbhub_mcp:8080/mcp`: [bytebase/dbhub](https://github.com/bytebase/dbhub) 2.1.0, one container for all SQL databases (MySQL, Postgres, …), read-only |
 | Gateway (native HTTP) | `mongodb` | `http://mongodb_mcp:3000/mcp`: [mongodb-js/mongodb-mcp-server](https://github.com/mongodb-js/mongodb-mcp-server) 3.3.0, official image, read-only |
 | Gateway (native HTTP) | `jenkins_test` | `http://jenkins_test_mcp:9887/mcp`: [lanbaoshen/mcp-jenkins](https://github.com/lanbaoshen/mcp-jenkins) 3.6.0 → test Jenkins, read-only |
@@ -164,6 +167,13 @@ More details:
 - **Key changes:** edit `.env` and re-run `./bootstrap.sh`. An empty key removes Stitch from the gateway.
 - **A rejected key** shows up in Claude only as `MCP server error: Server returned an error response`. Run `./bootstrap.sh` to see whether the key is accepted.
 - **Slow calls:** generating screens takes minutes. The gateway allows 300 seconds per call (`TOOL_TIMEOUT` in `.env`). If you raise it, also keep `MCPGATEWAY_POOL_RPC_FORWARD_TIMEOUT` (default 330) higher.
+
+### Council of High Intelligence
+AI personas that deliberate a decision over several rounds. The server only supplies personas, prompts, vote counting and verdicts; the Claude session does the thinking. It needs no keys.
+
+- **Source:** the image is built from `../council-of-high-intelligence`, next to this repo. For another location, set `COUNCIL_REPO` (absolute path) in `deploy/.env`.
+- **After changing that repo:** `docker compose up -d --build council_mcp && ./bootstrap.sh`. The container holds a copy, so edits don't show up by themselves.
+- **Providers:** the container can't see CLIs installed on the Mac (`codex`, `gemini`, …), so routing uses Anthropic only.
 
 ### SQL databases (DBHub)
 [bytebase/dbhub](https://github.com/bytebase/dbhub) serves **many named databases from one container**. Databases are configured **only in `deploy/.env`**, one group of `DBHUB_<ID>_<FIELD>` variables per database. Claude gets two tools per database, named after the id:
@@ -318,7 +328,7 @@ Each person exports `CONTEXTFORGE_TOKEN` in their shell profile. The desktop app
 
 ### Verify
 1. Start a new Claude Code session.
-2. Run `/mcp`. `contextforge` should show as **connected** with all `company-tools` tools (graylog, yfinance, alpaca, stitch, dbhub, mongodb, jenkins-test, jenkins-prod).
+2. Run `/mcp`. `contextforge` should show as **connected** with all `company-tools` tools (graylog, yfinance, alpaca, council, stitch, dbhub, mongodb, jenkins-test, jenkins-prod).
 3. Ask something that uses a tool, e.g. "List the MongoDB connections" or "Show the last 5 minutes of Graylog test logs".
 
 ### Troubleshooting

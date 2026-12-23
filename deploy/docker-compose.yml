@@ -5,7 +5,7 @@
 #   nginx :8080 -> gateway -> pgbouncer -> postgres      (+ redis cache)
 #   web_ui :3001 (+ web_ui_redis)                         new Web UI
 #   graylog_mcp, yfinance_mcp                             stdio -> HTTP MCP bridges
-#   alpaca_mcp, dbhub_mcp, mongodb_mcp, jenkins_test_mcp, jenkins_prod_mcp   native HTTP MCP servers
+#   alpaca_mcp, council_mcp, dbhub_mcp, mongodb_mcp, jenkins_test_mcp, jenkins_prod_mcp   native HTTP MCP servers
 #
 # Upgrade: bump GATEWAY_IMAGE in .env (and mcp-contextforge-gateway in bridges/graylog),
 # then compare with the upstream docker-compose.yml release notes.
@@ -493,6 +493,7 @@ services:
     image: postgres:18
     networks:
       mcpnet: null
+    restart: unless-stopped
     shm_size: 256m
     ulimits:
       nofile:
@@ -540,6 +541,7 @@ services:
     image: redis:latest
     networks:
       mcpnet: null
+    restart: unless-stopped
     ulimits:
       nofile:
         hard: 65536
@@ -683,6 +685,29 @@ services:
     tmpfs:
     - /tmp
     - /home/app:uid=10001,gid=10001
+  # Council of High Intelligence, built from a local repo next to this one (override: COUNCIL_REPO).
+  # gateway -> http://council_mcp:8000/mcp. No keys, no outside connections.
+  council_mcp:
+    build:
+      context: ../bridges/council
+      additional_contexts:
+        council: ${COUNCIL_REPO:-../../council-of-high-intelligence}
+    cap_drop:
+    - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+    image: local/council-mcp:1.2.0
+    networks:
+      mcpnet: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp
   # DBHub (github.com/bytebase/dbhub): one server, many named SQL databases (MySQL, Postgres, ...).
   # Databases are configured only in .env as DBHUB_<ID>_<FIELD>. dbhub_config renders them into
   # dbhub.toml on a private volume before dbhub_mcp starts. When .env changes, `docker compose up -d`
