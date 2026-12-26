@@ -14,6 +14,7 @@ Claude Code ──HTTP+Bearer──▶ nginx :8080 ──▶ gateway ──▶ g
                                                  ├──▶ alpaca_mcp   (Alpaca Trading API, native HTTP, paper + read-only by default)
                                                  ├──▶ stitch.googleapis.com (Google Stitch UI design, remote)
                                                  ├──▶ council_mcp  (Council of High Intelligence, native HTTP, built from a local repo)
+                                                 ├──▶ serena_mcp   (Serena code navigation, native HTTP, reads your local repos)
                                                  ├──▶ dbhub_mcp    (DBHub, many named SQL databases, native HTTP)
                                                  ├──▶ mongodb_mcp  (official MongoDB MCP, native HTTP)
                                                  ├──▶ jenkins_test_mcp  (mcp-jenkins → test Jenkins, native HTTP)
@@ -35,6 +36,7 @@ Browser ──▶ web_ui :3001 ──▶ gateway                 (web_ui_redis: 
 | `bridges/graylog/Dockerfile` | Image for the Graylog MCP server: Node + the stdio→HTTP bridge |
 | `bridges/alpaca/` | Image for the Alpaca MCP server (`serve.py` starts it for the gateway) |
 | `bridges/council/` | Image for the council MCP server, built from the `council-of-high-intelligence` repo |
+| `bridges/serena/` | Image for the Serena MCP server: official image plus an adapter that takes the project per call |
 | `bridges/yfinance/Dockerfile` | Image for the Yahoo Finance MCP server: Python + the stdio→HTTP bridge |
 
 Gateway plugins and the server catalog come from inside the image. The repo copies were identical, so nothing is mounted.
@@ -66,6 +68,7 @@ Run all commands from `deploy/`. If `docker` isn't found, run `export PATH="$HOM
 | Gateway (native HTTP) | `alpaca` | `http://alpaca_mcp:8000/mcp`: [alpacahq/alpaca-mcp-server](https://github.com/alpacahq/alpaca-mcp-server) 2.4.1, paper trading, trading tools off. Registered once keys are set. |
 | Gateway (remote) | `stitch` | `https://stitch.googleapis.com/mcp`: Google Stitch UI design, 18 tools. Registered once `STITCH_API_KEY` is set. |
 | Gateway (native HTTP) | `council` | `http://council_mcp:8000/mcp`: Council of High Intelligence 1.2.0, 18 tools, no keys. |
+| Gateway (native HTTP) | `serena` | `http://serena_mcp:8000/mcp`: Serena 2.1.0, 11 read-only code navigation tools, no keys. |
 | Gateway (native HTTP) | `dbhub` | `http://dbhub_mcp:8080/mcp`: [bytebase/dbhub](https://github.com/bytebase/dbhub) 2.1.0, one container for all SQL databases (MySQL, Postgres, …), read-only |
 | Gateway (native HTTP) | `mongodb` | `http://mongodb_mcp:3000/mcp`: [mongodb-js/mongodb-mcp-server](https://github.com/mongodb-js/mongodb-mcp-server) 3.3.0, official image, read-only |
 | Gateway (native HTTP) | `jenkins_test` | `http://jenkins_test_mcp:9887/mcp`: [lanbaoshen/mcp-jenkins](https://github.com/lanbaoshen/mcp-jenkins) 3.6.0 → test Jenkins, read-only |
@@ -174,6 +177,26 @@ AI personas that deliberate a decision over several rounds. The server only supp
 - **Source:** the image is built from `../council-of-high-intelligence`, next to this repo. For another location, set `COUNCIL_REPO` (absolute path) in `deploy/.env`.
 - **After changing that repo:** `docker compose up -d --build council_mcp && ./bootstrap.sh`. The container holds a copy, so edits don't show up by themselves.
 - **Providers:** the container can't see CLIs installed on the Mac (`codex`, `gemini`, …), so routing uses Anthropic only.
+
+### Serena (code navigation)
+[oraios/serena](https://github.com/oraios/serena) finds symbols, references, implementations and compile errors through a real language server, instead of text search.
+
+1. Set `SERENA_PROJECTS_DIR` in `deploy/.env` to the folder that contains your repos. Every sub-folder becomes a project; new repos show up by themselves.
+2. Apply it:
+   ```bash
+   docker compose up -d --build serena_mcp && ./bootstrap.sh
+   ```
+
+More details:
+- **Project per call:** every tool takes `project` (a name from `serena-list-projects`). Serena's own server has one active project shared by all clients, so parallel Claude sessions would switch each other's project. `bridges/serena/serve.py` replaces it.
+- **Read-only:** repos are mounted read-only, and Serena's edit, shell and memory tools are left out. Anyone with a gateway token can read these repos, including config files in them.
+- **Speed:** the first call on a project starts its language server (about 30 s for a 1,000-file service). Calls run one at a time.
+- **Memory:** the last 3 projects stay loaded (`SERENA_MAX_LOADED_PROJECTS`), each with up to 1 GB of Java heap (`SERENA_JAVA_HEAP`). Raise the 5G limit in `docker-compose.yml` along with them.
+- **Libraries:** taken from `~/.m2/repository` (override: `SERENA_MAVEN_REPO`), which is never written to. Missing ones are downloaded to the `serena_maven` volume. If a project shows "cannot be resolved" errors, build it once on the Mac, then `docker compose restart serena_mcp`.
+- **Validation policy:** two tool descriptions contain `> ` ("depth > 0"), so `bootstrap.sh` gives the `serena` gateway its own policy without that check, as for DBHub.
+- **Generated code:** Maven plugins that generate sources (e.g. `wsimport`) can't write to the read-only repo, so they show an error on `pom.xml`.
+- **Upgrade:** bump the tag in `bridges/serena/Dockerfile` and `docker-compose.yml`, then run the command from step 2. `serve.py` uses Serena's internals, so check a few calls afterwards.
+- **Logs:** `docker compose logs -f serena_mcp`
 
 ### SQL databases (DBHub)
 [bytebase/dbhub](https://github.com/bytebase/dbhub) serves **many named databases from one container**. Databases are configured **only in `deploy/.env`**, one group of `DBHUB_<ID>_<FIELD>` variables per database. Claude gets two tools per database, named after the id:
@@ -328,7 +351,7 @@ Each person exports `CONTEXTFORGE_TOKEN` in their shell profile. The desktop app
 
 ### Verify
 1. Start a new Claude Code session.
-2. Run `/mcp`. `contextforge` should show as **connected** with all `company-tools` tools (graylog, yfinance, alpaca, council, stitch, dbhub, mongodb, jenkins-test, jenkins-prod).
+2. Run `/mcp`. `contextforge` should show as **connected** with all `company-tools` tools (graylog, yfinance, alpaca, council, serena, stitch, dbhub, mongodb, jenkins-test, jenkins-prod).
 3. Ask something that uses a tool, e.g. "List the MongoDB connections" or "Show the last 5 minutes of Graylog test logs".
 
 ### Troubleshooting

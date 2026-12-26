@@ -5,7 +5,7 @@
 #   nginx :8080 -> gateway -> pgbouncer -> postgres      (+ redis cache)
 #   web_ui :3001 (+ web_ui_redis)                         new Web UI
 #   graylog_mcp, yfinance_mcp                             stdio -> HTTP MCP bridges
-#   alpaca_mcp, council_mcp, dbhub_mcp, mongodb_mcp, jenkins_test_mcp, jenkins_prod_mcp   native HTTP MCP servers
+#   alpaca_mcp, council_mcp, serena_mcp, dbhub_mcp, mongodb_mcp, jenkins_test_mcp, jenkins_prod_mcp   native HTTP MCP servers
 #
 # Upgrade: bump GATEWAY_IMAGE in .env (and mcp-contextforge-gateway in bridges/graylog),
 # then compare with the upstream docker-compose.yml release notes.
@@ -708,6 +708,38 @@ services:
     - no-new-privileges:true
     tmpfs:
     - /tmp
+  # Serena code navigation (github.com/oraios/serena): gateway -> http://serena_mcp:8000/mcp.
+  # Read-only over every repo in SERENA_PROJECTS_DIR; bridges/serena/serve.py has the tool list.
+  serena_mcp:
+    build:
+      context: ../bridges/serena
+    cap_drop:
+    - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: '4'
+          memory: 5G
+    environment:
+    # Each loaded Java project runs its own language server with up to this much heap.
+    - SERENA_MAX_LOADED_PROJECTS=${SERENA_MAX_LOADED_PROJECTS:-3}
+    - SERENA_JAVA_HEAP=${SERENA_JAVA_HEAP:-1G}
+    # Libraries come from this Mac's Maven repository (read-only); missing ones are downloaded to
+    # the serena_maven volume.
+    - JAVA_TOOL_OPTIONS=-Dmaven.repo.local.tail=/host-maven -Dmaven.repo.local.tail.ignoreAvailability=true
+    image: local/serena-mcp:2.1.0
+    init: true
+    networks:
+      mcpnet: null
+    restart: unless-stopped
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp
+    volumes:
+    - ${SERENA_PROJECTS_DIR:-../..}:/projects:ro
+    - ${SERENA_MAVEN_REPO:-~/.m2/repository}:/host-maven:ro
+    - serena_maven:/root/.m2/repository
   # DBHub (github.com/bytebase/dbhub): one server, many named SQL databases (MySQL, Postgres, ...).
   # Databases are configured only in .env as DBHUB_<ID>_<FIELD>. dbhub_config renders them into
   # dbhub.toml on a private volume before dbhub_mcp starts. When .env changes, `docker compose up -d`
@@ -886,4 +918,5 @@ networks:
 volumes:
   dbhub_config: {}
   pgdata: {}
+  serena_maven: {}
   web_ui_redis_data: {}

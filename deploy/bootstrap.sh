@@ -23,6 +23,7 @@ GATEWAYS=(
   "jenkins_prod|http://jenkins_prod_mcp:9887/mcp"
   "alpaca|http://alpaca_mcp:8000/mcp"
   "council|http://council_mcp:8000/mcp"
+  "serena|http://serena_mcp:8000/mcp"
 )
 
 # Minted inside the gateway container, which already has the admin email and JWT secret.
@@ -98,6 +99,7 @@ echo "alpaca: trading tools $([[ $allow_trading == true ]] && echo ENABLED || ec
 # Per-gateway tool validation policy (CEL, true = allowed). Overrides the global
 # TOOL_DESCRIPTION_FORBIDDEN_PATTERNS for that gateway only.
 # dbhub: DBHub's max_rows text contains "rows; capped", so the ";" check is dropped there.
+# serena: descriptions contain "depth > 0" and "->", so the "> " check is dropped there.
 set_policy() {
   local name=$1 policy=$2
   local id; id=$(api "$BASE/gateways?limit=0" | python3 -c 'import sys,json;print(next((g["id"] for g in json.load(sys.stdin) if g["name"]==sys.argv[1]),""))' "$name")
@@ -110,6 +112,7 @@ set_policy() {
 # Show which databases DBHub loaded from .env, and any it skipped.
 docker compose logs --no-log-prefix dbhub_config 2>/dev/null | grep '^DBHub config:' || true
 set_policy dbhub '!(description.contains("&&") || description.contains("||") || description.contains("$(") || description.contains("> ") || description.contains("< "))'
+set_policy serena '!(description.contains("&&") || description.contains(";") || description.contains("||") || description.contains("$(") || description.contains("< "))'
 
 # company-tools = every tool from the gateways above
 sleep 2
